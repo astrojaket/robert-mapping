@@ -369,6 +369,7 @@ class OutputConfig:
     save_report: bool = True
     overwrite: bool = False
     best_fit_color: str = "mediumpurple"
+    posterior_format: str = "full"
 
 
 @dataclass(frozen=True)
@@ -1207,7 +1208,14 @@ def mapping_config_from_dict(
     output = _section(root, "output")
     _check_keys(
         output,
-        {"directory", "save_resolved_config", "save_report", "overwrite", "best_fit_color"},
+        {
+            "directory",
+            "save_resolved_config",
+            "save_report",
+            "overwrite",
+            "best_fit_color",
+            "posterior_format",
+        },
         "output",
     )
     output.setdefault("directory", OutputConfig.directory)
@@ -1220,6 +1228,11 @@ def mapping_config_from_dict(
         best_fit_color=_string(
             output.get("best_fit_color", OutputConfig.best_fit_color),
             "output.best_fit_color",
+        ),
+        posterior_format=_choice(
+            output.get("posterior_format", OutputConfig.posterior_format),
+            "output.posterior_format",
+            {"compact", "full"},
         ),
     )
 

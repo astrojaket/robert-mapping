@@ -12,6 +12,7 @@ import numpy as np
 
 from robert_mapping.config import MappingConfig
 from robert_mapping.data import load_light_curve
+from robert_mapping.inference.posterior import posterior_curve
 from robert_mapping.physics import render_map
 from robert_mapping.physics.longitude import evaluate_longitude_map
 
@@ -797,15 +798,13 @@ def _make_longitude_production_report(
         coefficients_by_chain = np.asarray(
             archive["longitude_coefficients_by_chain"], dtype=float
         )
+        flux_values = posterior_curve(archive, "flux")
         flux_samples = (
-            np.asarray(archive["flux"], dtype=float)
-            if "flux" in archive
-            else None
+            None if flux_values is None else np.asarray(flux_values, dtype=float)
         )
+        nuisance_values = posterior_curve(archive, "systematics_model")
         nuisance_samples = (
-            np.asarray(archive["systematics_model"], dtype=float)
-            if "systematics_model" in archive
-            else None
+            None if nuisance_values is None else np.asarray(nuisance_values, dtype=float)
         )
         nuisance_coefficient_samples = (
             np.asarray(archive["systematics_coefficients"], dtype=float)
@@ -1441,10 +1440,9 @@ def make_production_report(config: MappingConfig) -> dict[str, Any]:
         harmonic_by_chain = np.asarray(
             archive["harmonic_coefficients_by_chain"], dtype=float
         )
+        nuisance_values = posterior_curve(archive, "systematics_model")
         nuisance_samples = (
-            np.asarray(archive["systematics_model"], dtype=float)
-            if "systematics_model" in archive
-            else None
+            None if nuisance_values is None else np.asarray(nuisance_values, dtype=float)
         )
         nuisance_coefficient_samples = (
             np.asarray(archive["systematics_coefficients"], dtype=float)
