@@ -1453,7 +1453,7 @@ index e62c00671f972d9f384b20da9dd62aeb89c72f25..0caee57a5d0bd41a3e5f77cbd4a63356
 \ No newline at end of file
 +    main()
 diff --git a/results_analysis/stats.py b/results_analysis/stats.py
-index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465dfedda3d0 100644
+index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..280581724f0a1e49e6c4843bf6ad36e377ad9ac1 100644
 --- a/results_analysis/stats.py
 +++ b/results_analysis/stats.py
 @@ -4,15 +4,19 @@ from __future__ import annotations
@@ -1796,7 +1796,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
      lons = np.asarray(wrap_longitude(np.degrees(longitude)), dtype=float)
      lats = np.degrees(np.asarray(latitude, dtype=float))
      mask = (lons >= -90.0) & (lons <= 90.0)
-@@ -1265,11 +1429,12 @@ def plot_map_summary(maps, longitude, latitude, stats_directory, injection=None,
+@@ -1265,11 +1429,26 @@ def plot_map_summary(maps, longitude, latitude, stats_directory, injection=None,
      xx, yy = dayside_projection(lon_grid, lat_grid)
      injection_point = injected_hotspot(injection)
      samples = hotspot_samples(maps, longitude, latitude)
@@ -1805,12 +1805,27 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
          fig = plt.figure(figsize=(10.5, 7.2))
          ax = fig.add_axes([0.07, 0.22, 0.76, 0.62])
          cax = fig.add_axes([0.87, 0.32, 0.025, 0.42])
-         image = ax.contourf(xx, yy, values * 1.0e6, levels=32, cmap="Purples_r", zorder=1)
+-        image = ax.contourf(xx, yy, values * 1.0e6, levels=32, cmap="Purples_r", zorder=1)
++        values_ppm = values * 1.0e6
++        finite_ppm = values_ppm[np.isfinite(values_ppm)]
++        if finite_ppm.size and np.ptp(finite_ppm) <= max(
++            1.0e-9, float(np.max(np.abs(finite_ppm))) * 1.0e-12
++        ):
++            centre = float(np.median(finite_ppm))
++            if filename == "map_standard_deviation.png":
++                limits = (0.0, max(float(np.max(finite_ppm)) * 1.01, 1.0))
++            else:
++                padding = max(abs(centre) * 1.0e-6, 1.0)
++                limits = (centre - padding, centre + padding)
++            contour_levels = np.linspace(*limits, 32)
++        else:
++            contour_levels = 32
++        image = ax.contourf(xx, yy, values_ppm, levels=contour_levels, cmap="Purples_r", zorder=1)
 +        style_axis(ax)
          draw_dayside_grid(ax)
          handles = []
          if injection_point is not None and -90.0 <= injection_point[0] <= 90.0:
-@@ -1281,26 +1446,30 @@ def plot_map_summary(maps, longitude, latitude, stats_directory, injection=None,
+@@ -1281,26 +1460,30 @@ def plot_map_summary(maps, longitude, latitude, stats_directory, injection=None,
          if centre_handle is not None:
              handles.append(centre_handle)
          colorbar = fig.colorbar(image, cax=cax)
@@ -1849,7 +1864,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
  
      return {
          "n_coefficient_samples": int(coefficients.shape[0]),
-@@ -1319,6 +1488,8 @@ def analyse_map(data, stats_directory):
+@@ -1319,6 +1502,8 @@ def analyse_map(data, stats_directory):
  
  def longitude_profile_samples(data, nlon=1441):
      """Evaluate every posterior longitude-map sample on a common longitude grid."""
@@ -1858,7 +1873,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
      posterior = data["posterior"]
      if "coefficients" not in posterior:
          raise KeyError("Longitude fit posterior does not contain coefficients.")
-@@ -1351,11 +1522,7 @@ def longitude_hotspot_samples(longitude_degrees, profiles):
+@@ -1351,11 +1536,7 @@ def longitude_hotspot_samples(longitude_degrees, profiles):
      mask = (longitude_degrees >= -90) & (longitude_degrees <= 90)
      if not np.any(mask):
          raise ValueError("No dayside longitudes in grid.")
@@ -1871,7 +1886,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
  
  def plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory, injection=None, hotspot_draws=None):
      """Plot dayside longitudinal profile, input offset and hottest-point 1-sigma band."""
-@@ -1366,10 +1533,12 @@ def plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory
+@@ -1366,10 +1547,12 @@ def plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory
      median = np.nanmedian(values, axis=0)
      q16, q84 = np.nanquantile(values, [0.16, 0.84], axis=0)
      q025, q975 = np.nanquantile(values, [0.025, 0.975], axis=0)
@@ -1888,7 +1903,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
      ax.axvline(0.0, color="black", linestyle="--", linewidth=1.0, label="Substellar longitude")
      if hotspot_draws is not None:
          valid = np.asarray(hotspot_draws, dtype=float)
-@@ -1386,10 +1555,11 @@ def plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory
+@@ -1386,10 +1569,11 @@ def plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory
          if not np.isclose(lat, 0):
              label += f" (latitude offset = {lat:g} deg)"
          ax.axvline(lon, color="cyan", linestyle="-.", linewidth=1.8, label=label)
@@ -1903,7 +1918,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
      plt.close(fig)
  
  def analyse_longitude_map(data, stats_directory):
-@@ -1401,12 +1571,13 @@ def analyse_longitude_map(data, stats_directory):
+@@ -1401,12 +1585,13 @@ def analyse_longitude_map(data, stats_directory):
      longitude_resolution = 0.5 * float(np.median(np.diff(longitude_degrees)))
      hotspot = add_resolution_uncertainty(hotspot, longitude_resolution, circular=False)
  
@@ -1920,7 +1935,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
  
      return {
          "n_coefficient_samples": int(profiles.shape[0]),
-@@ -1736,7 +1907,16 @@ def save_parameter_csv(data, stats_directory):
+@@ -1736,7 +1921,16 @@ def save_parameter_csv(data, stats_directory):
  def calculate_stats(fit_directory):
      """Calculate and save all available statistics for one fit."""
      data = load_fit(fit_directory)
@@ -1938,7 +1953,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
  
      stats_directory = data["directory"] / "stats"
      stats_directory.mkdir(parents=True, exist_ok=True)
-@@ -1744,6 +1924,8 @@ def calculate_stats(fit_directory):
+@@ -1744,6 +1938,8 @@ def calculate_stats(fit_directory):
      print(f"Fit directory: {data['directory']}")
      print(f"Fit type: {fit_type}")
      print(f"Stats directory: {stats_directory}")
@@ -1947,7 +1962,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
  
      n_parameters, parameter_count_details = sampled_parameter_count(data["posterior"], fit_type, data["metadata"].get("degree"), metadata=data["metadata"], return_details=True)
      print(f"Free parameter count: {n_parameters} ({parameter_count_details['count_method']})")
-@@ -1800,6 +1982,7 @@ def calculate_stats(fit_directory):
+@@ -1800,6 +1996,7 @@ def calculate_stats(fit_directory):
          "injection_metadata": data.get("injection_metadata"),
          "fit_name": data["metadata"].get("name", data["directory"].name),
          "fit_type": fit_type,
@@ -1955,7 +1970,7 @@ index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..18a4c9b829101a8d56d2e4c61ef1465d
          "degree": data["metadata"].get("degree"),
          "fit_directory": str(data["directory"]),
          "fit_statistics": fit_statistics,
-@@ -1893,4 +2076,4 @@ def main():
+@@ -1893,4 +2090,4 @@ def main():
  
  
  if __name__ == "__main__":
