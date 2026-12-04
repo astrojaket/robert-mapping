@@ -1,0 +1,2304 @@
+diff --git a/checkpoint_identity.py b/checkpoint_identity.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..523b15a488ccb271831c2bfdcbae79bf4db94020
+--- /dev/null
++++ b/checkpoint_identity.py
+@@ -0,0 +1,179 @@
++"""Build stable identities for resumable fits and cross-validation folds."""
++
++from __future__ import annotations
++
++from dataclasses import fields, is_dataclass
++import hashlib
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import sys
++from typing import Any, Mapping
++
++import numpy as np
++
++RUNTIME_INFERENCE_SETTINGS = frozenset({
++    "batch_draws",
++    "max_draws_per_chain",
++    "min_draws_per_chain",
++    "monitor_parameters",
++    "progress_bar",
++    "rhat_limit",
++    "ess_limit",
++})
++
++
++def _canonical(value: Any) -> Any:
++    """Convert settings to deterministic JSON-compatible values."""
++    if is_dataclass(value):
++        return {item.name: _canonical(getattr(value, item.name)) for item in fields(value)}
++    if isinstance(value, Path):
++        return str(value)
++    if isinstance(value, np.ndarray):
++        return {
++            "dtype": value.dtype.str,
++            "shape": list(value.shape),
++            "values": _canonical(value.tolist()),
++        }
++    if isinstance(value, np.generic):
++        return _canonical(value.item())
++    if isinstance(value, Mapping):
++        return {str(key): _canonical(item) for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))}
++    if isinstance(value, (tuple, list)):
++        return [_canonical(item) for item in value]
++    if isinstance(value, float):
++        if not np.isfinite(value):
++            return {"float": repr(value)}
++        return value
++    if value is None or isinstance(value, (str, int, bool)):
++        return value
++    return repr(value)
++
++
++def _source_roots() -> list[Path]:
++    roots = [Path(__file__).resolve().parent]
++    mapping_module = sys.modules.get("robert_mapping")
++    if mapping_module is not None:
++        package_paths = getattr(mapping_module, "__path__", ())
++        roots.extend(Path(path).resolve() for path in package_paths)
++        module_file = getattr(mapping_module, "__file__", None)
++        if module_file:
++            roots.append(Path(module_file).resolve().parent)
++    else:
++        spec = importlib.util.find_spec("robert_mapping")
++        if spec is not None:
++            roots.extend(Path(path).resolve() for path in (spec.submodule_search_locations or ()))
++            if spec.origin and spec.origin not in ("built-in", "frozen"):
++                roots.append(Path(spec.origin).resolve().parent)
++
++    unique = {}
++    for root in roots:
++        if root.is_dir():
++            unique[str(root)] = root
++    return sorted(unique.values(), key=lambda root: (root.name, root.as_posix()))
++
++
++def _source_identity() -> str:
++    """Hash Python source in my_tools and the active ROBERT package."""
++    digest = hashlib.sha256()
++    for root_index, root in enumerate(_source_roots()):
++        for path in sorted(root.rglob("*.py")):
++            if any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(root).parts):
++                continue
++            relative = path.relative_to(root).as_posix()
++            digest.update(f"root-{root_index}:{root.name}".encode("utf-8"))
++            digest.update(b"\0")
++            digest.update(relative.encode("utf-8"))
++            digest.update(b"\0")
++            digest.update(path.read_bytes())
++            digest.update(b"\0")
++    return digest.hexdigest()
++
++
++def _model_identity(model: Any) -> dict[str, str]:
++    function = getattr(model, "__func__", model)
++    result = {
++        "module": str(getattr(function, "__module__", "")),
++        "qualname": str(getattr(function, "__qualname__", type(function).__qualname__)),
++    }
++    try:
++        source = inspect.getsource(function)
++    except (OSError, TypeError):
++        code = getattr(function, "__code__", None)
++        source = "" if code is None else code.co_code.hex()
++    result["source_sha256"] = hashlib.sha256(source.encode("utf-8")).hexdigest()
++    return result
++
++
++def _data_identity(data: Any) -> dict[str, Any]:
++    if isinstance(data, Mapping):
++        required = ("time", "flux", "flux_err")
++        missing = set(required) - set(data)
++        if missing:
++            raise ValueError(f"Checkpoint identity is missing data arrays: {sorted(missing)}")
++        items = ((name, data[name]) for name in required)
++    else:
++        values = tuple(data)
++        if len(values) != 3:
++            raise ValueError("Checkpoint identity requires time, flux and flux_err arrays.")
++        items = zip(("time", "flux", "flux_err"), values)
++
++    result = {}
++    for name, values in items:
++        array = np.ascontiguousarray(np.asarray(values, dtype="<f8"))
++        digest = hashlib.sha256()
++        digest.update(array.dtype.str.encode("ascii"))
++        digest.update(json.dumps(list(array.shape), separators=(",", ":")).encode("ascii"))
++        digest.update(array.tobytes(order="C"))
++        result[str(name)] = digest.hexdigest()
++    return result
++
++
++def fit_checkpoint_identity(config: Any, fit_spec: Any, data: Any, model: Any = None) -> str:
++    """Return a digest that changes when fit inputs, settings, or code change."""
++    if data is None:
++        raise ValueError("Checkpoint identity requires the time, flux and flux_err arrays.")
++
++    if is_dataclass(fit_spec):
++        fit_settings = {item.name: getattr(fit_spec, item.name) for item in fields(fit_spec)}
++    else:
++        fit_settings = dict(fit_spec)
++    inference_settings = dict(fit_settings.get("inference", {}))
++    inference_settings.pop("_checkpoint_dir", None)
++    fit_settings["inference"] = {
++        name: value for name, value in inference_settings.items()
++        if name not in RUNTIME_INFERENCE_SETTINGS
++    }
++
++    config_settings = {
++        name: getattr(config, name)
++        for name in ("schema_version", "project", "preprocessing", "system", "systematics", "compute", "inference", "priors")
++        if hasattr(config, name)
++    }
++    if "inference" in config_settings:
++        inference = config_settings["inference"]
++        if is_dataclass(inference):
++            inference = {item.name: getattr(inference, item.name) for item in fields(inference)}
++        config_settings["inference"] = {
++            name: value for name, value in inference.items()
++            if name not in RUNTIME_INFERENCE_SETTINGS
++        }
++    if hasattr(config, "data"):
++        data_settings = config.data
++        config_settings["data"] = {
++            name: getattr(data_settings, name)
++            for name in ("exposure_seconds", "time_unit")
++            if hasattr(data_settings, name)
++        }
++
++    payload = {
++        "format": "robert-fit-checkpoint-identity-v1",
++        "data": _data_identity(data),
++        "config": _canonical(config_settings),
++        "fit": _canonical(fit_settings),
++        "model": None if model is None else _model_identity(model),
++        "source_sha256": _source_identity(),
++    }
++    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
++    return hashlib.sha256(encoded).hexdigest()
+diff --git a/data_preprocessing/config.py b/data_preprocessing/config.py
+index 6d7a802a31656fd47e26564deb9170c6b827fd07..a2c51168b752fe7ae4c2d4b8cd2650e4ae4699ca 100644
+--- a/data_preprocessing/config.py
++++ b/data_preprocessing/config.py
+@@ -4,6 +4,8 @@ from __future__ import annotations
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Any
++import math
++
+ import yaml
+ 
+ 
+@@ -108,6 +110,7 @@ class PolynomialSystematicsConfig:
+ class RampSystematicsConfig:
+     enabled: bool = False
+     r0: float = 0.0
++    # The exponential uses exp(-elapsed_days / r1).
+     r1: float = 1.0
+ 
+ 
+@@ -420,13 +423,16 @@ def _parse_systematics(raw: dict[str, Any]) -> SystematicsConfig:
+     polynomial = _mapping(raw.get("polynomial"), "systematics.polynomial", required=False)
+     ramp = _mapping(raw.get("ramp"), "systematics.ramp", required=False)
+     error_inflation = float(raw.get("error_inflation", 1.0))
++    ramp_timescale_days = float(ramp.get("r1", 1.0))
+ 
+     if error_inflation <= 0.0:
+         raise ValueError("systematics.error_inflation must be positive.")
++    if not math.isfinite(ramp_timescale_days) or ramp_timescale_days <= 0.0:
++        raise ValueError("systematics.ramp.r1 must be a positive time constant in days.")
+ 
+     model = str(raw.get("model", "multiplicative")).lower()
+     if model not in ("multiplicative", "additive"): raise ValueError("systematics.model must be additive or multiplicative")
+-    return SystematicsConfig(model=model, error_inflation=error_inflation, polynomial=PolynomialSystematicsConfig(enabled=bool(polynomial.get("enabled", False)), order=int(polynomial.get("order", 1)), c0=float(polynomial.get("c0", 0.0)), c1=float(polynomial.get("c1", 0.0))), ramp=RampSystematicsConfig(enabled=bool(ramp.get("enabled", False)), r0=float(ramp.get("r0", 0.0)), r1=float(ramp.get("r1", 1.0))))
++    return SystematicsConfig(model=model, error_inflation=error_inflation, polynomial=PolynomialSystematicsConfig(enabled=bool(polynomial.get("enabled", False)), order=int(polynomial.get("order", 1)), c0=float(polynomial.get("c0", 0.0)), c1=float(polynomial.get("c1", 0.0))), ramp=RampSystematicsConfig(enabled=bool(ramp.get("enabled", False)), r0=float(ramp.get("r0", 0.0)), r1=ramp_timescale_days))
+ 
+ def _parse_compute(raw: dict[str, Any]) -> ComputeConfig:
+     #config = ComputeConfig(max_cpus=int(raw.get("max_cpus", 1)), threads=int(raw.get("threads", 1)), quadrature_radial=int(raw.get("quadrature_radial", 32)), quadrature_azimuth=int(raw.get("quadrature_azimuth", 64)), exposure_subsamples=int(raw.get("exposure_subsamples", 1)), occultation_softness=float(raw.get("occultation_softness", 0.02)))
+@@ -750,4 +756,4 @@ def load_config(config_file: str | Path) -> ExperimentConfig:
+     output_raw = _mapping(raw.get("output"), "output")
+     output = OutputConfig(directory=_resolve_path(_required(output_raw, "directory", "output"), base_dir), overwrite=bool(output_raw.get("overwrite", False)))
+ 
+-    return ExperimentConfig(source_path=source_path, base_dir=base_dir, schema_version=schema_version, project=project, data=data, preprocessing=preprocessing, system=system, systematics=systematics, compute=compute, inference=inference, priors=priors, fits=fits, simulation=simulation, retrieval=retrieval, output=output)
+\ No newline at end of file
++    return ExperimentConfig(source_path=source_path, base_dir=base_dir, schema_version=schema_version, project=project, data=data, preprocessing=preprocessing, system=system, systematics=systematics, compute=compute, inference=inference, priors=priors, fits=fits, simulation=simulation, retrieval=retrieval, output=output)
+diff --git a/files/w121b_cvs.yml b/files/w121b_cvs.yml
+index 89415cfaa0ab24af0c97deccf1de160df8bfabb4..9f5e1b743f7eabc2a97293506916dcc6be4e1a04 100644
+--- a/files/w121b_cvs.yml
++++ b/files/w121b_cvs.yml
+@@ -8,7 +8,7 @@ data:
+   time: ../files/data/WASP121b/MIRI_LRS/time.npy  # EDIT
+   flux: ../files/data/WASP121b/MIRI_LRS/corrected_flux.npy  # EDIT
+   flux_err: ../files/data/WASP121b/MIRI_LRS/corrected_flux_uncertainty.npy # EDIT
+-  exposure_seconds: 0.0  # EDIT if required
++  exposure_seconds: 13.3590184
+   time_unit: day
+ 
+ preprocessing:
+@@ -30,9 +30,9 @@ system:
+   stellar_radius_rsun: 1.437
+ 
+ compute:
+-  quadrature_radial: 32
+-  quadrature_azimuth: 64
+-  exposure_subsamples: 1
++  quadrature_radial: 24
++  quadrature_azimuth: 96
++  exposure_subsamples: 4
+   occultation_softness: 0.01
+   include_light_delay: true
+ 
+@@ -73,7 +73,7 @@ systematics:
+   ramp:
+     enabled: true
+     r0: 0 #-0.0017147168493301223  #from m2
+-    r1: 1 # 0.9999449004665326 #from m2
++    r1: 0.03663003663  # Exponential time constant in days, equivalent to 27.3/day.
+ 
+ priors:
+   planet_amp:
+diff --git a/files/w121b_fits.yml b/files/w121b_fits.yml
+index 9cf9a33d9dda2998f39c890c298d71401ce36c5b..391fcb3ee2903a604461ad9582e6731125389ed9 100644
+--- a/files/w121b_fits.yml
++++ b/files/w121b_fits.yml
+@@ -8,7 +8,7 @@ data:
+   time: ../files/data/WASP121b/MIRI_LRS/time.npy  # EDIT
+   flux: ../files/data/WASP121b/MIRI_LRS/corrected_flux.npy  # EDIT
+   flux_err: ../files/data/WASP121b/MIRI_LRS/corrected_flux_uncertainty.npy # EDIT
+-  exposure_seconds: 0.0  # EDIT if required
++  exposure_seconds: 13.3590184
+   time_unit: day
+ 
+ preprocessing:
+@@ -17,7 +17,7 @@ preprocessing:
+   normalize: false
+   bin_size: 1
+ 
+-# Shared fixed values for ALL three fits. EDIT to your desired values.
++# Fixed system values for both fits.
+ system:
+   period_days: 1.274924790
+   transit_time: 58661.063794
+@@ -30,9 +30,9 @@ system:
+   stellar_radius_rsun: 1.437
+ 
+ compute:
+-  quadrature_radial: 32
+-  quadrature_azimuth: 64
+-  exposure_subsamples: 1
++  quadrature_radial: 24
++  quadrature_azimuth: 96
++  exposure_subsamples: 4
+   occultation_softness: 0.01
+   include_light_delay: true
+ 
+@@ -61,7 +61,7 @@ inference:
+   ess_limit: 400
+   # Monitor sites differ across map types; use per-fit overrides below if desired.
+ 
+-# Shared fixed nuisance model for ALL three fits. EDIT values as needed.
++# The table has already been corrected for these instrument terms.
+ systematics:
+   model: multiplicative
+   error_inflation: 1
+@@ -73,7 +73,7 @@ systematics:
+   ramp:
+     enabled: false
+     r0: 0 #-0.0017147168493301223  #from m2
+-    r1: 1 # 0.9999449004665326 #from m2
++    r1: 0.03663003663  # Exponential time constant in days, equivalent to 27.3/day.
+ 
+ priors:
+   planet_amp:
+@@ -91,23 +91,13 @@ priors:
+       std: 1.0
+ 
+ fits:
+-
+-
+-  - name: fourier_n2
+-    type: fourier
+-    degree: 2
+-    parameters:
+-      orbital: fixed
+-      limb_darkening: fixed
+-      systematics: fixed
+-      error_inflation: fixed
+-    cross_validation:
+-      enabled: false
+-      folds_per_ingress_egress: 5
+-
+-  - name: spherical_harmonic_l2
+-    type: spherical_harmonic
+-    degree: 2
++  - name: pixel_l1
++    type: pixel
++    degree: 1
++    pixel_grid: mollweide
++    pixel_oversample: 3
++    pixel_log_sigma: 0.60
++    positive: true
+     parameters:
+       orbital: fixed
+       limb_darkening: fixed
+@@ -115,13 +105,13 @@ fits:
+       error_inflation: fixed
+     cross_validation:
+       enabled: false
+-      folds_per_ingress_egress: 5
+ 
+-  - name: pixel_l2
++  - name: uniform_l0
+     type: pixel
+-    degree: 2
++    degree: 0
+     pixel_grid: mollweide
+     pixel_oversample: 3
++    pixel_log_sigma: 0.60
+     positive: true
+     parameters:
+       orbital: fixed
+@@ -130,16 +120,12 @@ fits:
+       error_inflation: fixed
+     cross_validation:
+       enabled: false
+-      folds_per_ingress_egress: 5
+-
+-
+-
+ 
+ 
+ retrieval:
+   analyse: true
+-  compare: true
++  compare: false  # Enable when spreadsheet output is needed.
+ 
+ output:
+-  directory: ../../w121b_MIRI_flux_corrected/fits_v2  # EDIT
+-  overwrite: true
++  directory: ../../w121b_MIRI_flux_corrected/verified_degree1  # EDIT
++  overwrite: false
+diff --git a/files/w121b_fits_uncorrected.yml b/files/w121b_fits_uncorrected.yml
+index ce28e4d6fc3400cf63855a097c81ad844031907c..0d14d05c3c3b5e1077987d6568c466013bc3737c 100644
+--- a/files/w121b_fits_uncorrected.yml
++++ b/files/w121b_fits_uncorrected.yml
+@@ -8,7 +8,7 @@ data:
+   time: ../files/data/WASP121b/MIRI_LRS/time.npy  # EDIT
+   flux: ../files/data/WASP121b/MIRI_LRS/flux.npy  # EDIT
+   flux_err: ../files/data/WASP121b/MIRI_LRS/uncertainty.npy # EDIT
+-  exposure_seconds: 0.0  # EDIT if required
++  exposure_seconds: 13.3590184
+   time_unit: day
+ 
+ preprocessing:
+@@ -17,7 +17,7 @@ preprocessing:
+   normalize: false
+   bin_size: 1
+ 
+-# Shared fixed values for ALL three fits. EDIT to your desired values.
++# Fixed system values for both fits.
+ system:
+   period_days: 1.274924790
+   transit_time: 58661.063794
+@@ -30,9 +30,9 @@ system:
+   stellar_radius_rsun: 1.437
+ 
+ compute:
+-  quadrature_radial: 32
+-  quadrature_azimuth: 64
+-  exposure_subsamples: 1
++  quadrature_radial: 24
++  quadrature_azimuth: 96
++  exposure_subsamples: 4
+   occultation_softness: 0.01
+   include_light_delay: true
+ 
+@@ -61,7 +61,7 @@ inference:
+   ess_limit: 400
+   # Monitor sites differ across map types; use per-fit overrides below if desired.
+ 
+-# Shared fixed nuisance model for ALL three fits. EDIT values as needed.
++# Starting values for the jointly fitted nuisance model.
+ systematics:
+   model: multiplicative
+   error_inflation: 1
+@@ -73,7 +73,7 @@ systematics:
+   ramp:
+     enabled: true
+     r0: 0 #-0.0017147168493301223  #from m2
+-    r1: 1 # 0.9999449004665326 #from m2
++    r1: 0.03663003663  # Exponential time constant in days, equivalent to 27.3/day.
+ 
+ priors:
+   planet_amp:
+@@ -92,38 +92,28 @@ priors:
+   systematics:
+     c0:
+       mean: 0.0
+-      std: 0.1
++      std: 0.001
+     c1:
+       mean: 0.0
+-      std: 0.1
++      std: 0.01
+     r0:
+       mean: 0.0
+-      std: 0.1
++      std: 0.0004
+     r1:
+-      mean: 1.0
+-      std: 0.5
++      mean: 0.03663003663  # Days
++      std: 0.0094
+   error_inflation:
+     mean: 1.0
+     std: 0.1
+ 
+ fits:
+-
+-
+-  - name: fourier_n2
+-    type: fourier
+-    degree: 2
+-    parameters:
+-      orbital: fixed
+-      limb_darkening: fixed
+-      systematics: fit
+-      error_inflation: fit
+-    cross_validation:
+-      enabled: false
+-      folds_per_ingress_egress: 5
+-
+-  - name: spherical_harmonic_l2
+-    type: spherical_harmonic
+-    degree: 2
++  - name: pixel_l1
++    type: pixel
++    degree: 1
++    pixel_grid: mollweide
++    pixel_oversample: 3
++    pixel_log_sigma: 0.60
++    positive: true
+     parameters:
+       orbital: fixed
+       limb_darkening: fixed
+@@ -131,13 +121,13 @@ fits:
+       error_inflation: fit
+     cross_validation:
+       enabled: false
+-      folds_per_ingress_egress: 5
+ 
+-  - name: pixel_l2
++  - name: uniform_l0
+     type: pixel
+-    degree: 2
++    degree: 0
+     pixel_grid: mollweide
+     pixel_oversample: 3
++    pixel_log_sigma: 0.60
+     positive: true
+     parameters:
+       orbital: fixed
+@@ -146,13 +136,12 @@ fits:
+       error_inflation: fit
+     cross_validation:
+       enabled: false
+-      folds_per_ingress_egress: 5
+ 
+ 
+ retrieval:
+   analyse: true
+-  compare: true
++  compare: false  # Enable when spreadsheet output is needed.
+ 
+ output:
+-  directory: ../../w121b_MIRI_flux_uncorrected/fits  # EDIT
+-  overwrite: true
++  directory: ../../w121b_MIRI_flux_uncorrected/verified_degree1  # EDIT
++  overwrite: false
+diff --git a/files/w121b_mapping_signal.yml b/files/w121b_mapping_signal.yml
+index f403c706a42448c6c63c50268fccb66e872eba1d..dfb8be140daa362a22c68947c7b026bd0ecfbe30 100644
+--- a/files/w121b_mapping_signal.yml
++++ b/files/w121b_mapping_signal.yml
+@@ -8,7 +8,7 @@ data:
+   time: ../files/data/WASP121b/MIRI_LRS/time.npy  # EDIT
+   flux: ../files/data/WASP121b/MIRI_LRS/flux.npy  # EDIT
+   flux_err: ../files/data/WASP121b/MIRI_LRS/uncertainty.npy # EDIT
+-  exposure_seconds: 0.0  # EDIT if required
++  exposure_seconds: 13.3590184
+   time_unit: day
+ 
+ preprocessing:
+@@ -30,9 +30,9 @@ system:
+   stellar_radius_rsun: 1.437
+ 
+ compute:
+-  quadrature_radial: 32
+-  quadrature_azimuth: 64
+-  exposure_subsamples: 1
++  quadrature_radial: 24
++  quadrature_azimuth: 96
++  exposure_subsamples: 4
+   occultation_softness: 0.01
+   include_light_delay: true
+ 
+@@ -73,7 +73,7 @@ systematics:
+   ramp:
+     enabled: true
+     r0: 0.00136 #from prev
+-    r1:  27.3
++    r1: 0.03663003663  # Exponential time constant in days, equivalent to 27.3/day.
+ 
+ priors:
+   planet_amp:
+@@ -95,13 +95,13 @@ priors:
+       std: 0.001
+     c1:
+       mean: 0.0
+-      std: 0.001
++      std: 0.01
+     r0:
+       mean: 0.0
+-      std: 0.001
++      std: 0.0004
+     r1:
+-      mean: 1.0
+-      std: 0.01
++      mean: 0.03663003663  # Days
++      std: 0.0094
+   error_inflation:
+     mean: 1.0
+     std: 0.1
+diff --git a/fitting/fourier_fit.py b/fitting/fourier_fit.py
+index 8305bb6984ddec913e8dd6a71cb25519f88dba42..a63bc67ce924fb1c7883be6aff57c70bcf93314d 100644
+--- a/fitting/fourier_fit.py
++++ b/fitting/fourier_fit.py
+@@ -11,6 +11,11 @@ import numpyro.distributions as dist
+ 
+ from robert_mapping.physics import disk_quadrature, secondary_eclipse_design_matrix, stellar_transit_flux
+ from .inference import planet_evaluation_time, apply_systematics_and_likelihood, common_initial_values, exposure_sample_times_jax, fixed_stellar_model, get_quadrature, make_fit_result, run_nuts, sample_or_fix_system, sample_parameter, parameter_mode, parameter_prior, parameter_initial, sample_vector, subsample_times, system_values, validate_data, q_to_u
++from .resolved_geometry import (
++    config_with_fixed_system_values,
++    fixed_geometry_can_be_cached,
++    resolved_system_values,
++)
+ 
+ #####################################################
+ ################ coefficient helpers ################
+@@ -93,14 +98,14 @@ def uniform_planet_visibility_jax(time, period, a_over_rstar, inclination_degree
+ 
+     return jnp.clip(visibility, 0.0, 1.0)
+ 
+-def fixed_planet_visibility_samples(time, config):
++def fixed_planet_visibility_samples(time, config, fit_spec=None):
+     """Calculate exact fixed-geometry visibility at every exposure subsample."""
+-    values = system_values(config)
++    values = resolved_system_values(config, fit_spec)
+     quadrature = get_quadrature(config)
+     sampled_time = subsample_times(time, float(config.data.exposure_seconds), int(config.compute.exposure_subsamples))
+     flat_time = sampled_time.reshape(-1)
+ 
+-    uniform_samples = np.asarray(secondary_eclipse_design_matrix(flat_time, values["period"], values["a_over_rstar"], values["inclination"], values["radius_ratio"], 0, values["t0"], theta0=np.pi, subobserver_lat=np.deg2rad(90.0 - values["inclination"]), angle_unit="deg", quadrature=quadrature, light_delay=config.compute.include_light_delay, rstar_meters=(config.system.stellar_radius_rsun * 6.957e8 if config.compute.include_light_delay else None)), dtype=float)[:, 0]
++    uniform_samples = np.asarray(secondary_eclipse_design_matrix(flat_time, values["period"], values["a_over_rstar"], values["inclination"], values["radius_ratio"], 0, values["t0"], theta0=np.pi, subobserver_lat=np.deg2rad(90.0 - values["inclination"]), angle_unit="deg", quadrature=quadrature, light_delay=config.compute.include_light_delay, rstar_meters=(values["stellar_radius_rsun"] * 6.957e8 if config.compute.include_light_delay else None)), dtype=float)[:, 0]
+     uniform_samples = uniform_samples.reshape(sampled_time.shape)
+ 
+     unobscured = float(np.max(uniform_samples))
+@@ -157,15 +162,17 @@ def fit_fourier(time, flux, flux_err, config, fit_spec):
+     sampled_time_jax, flat_time_jax = exposure_sample_times_jax(time_jax, exposure_seconds, exposure_subsamples)
+ 
+     orbital_is_fixed = all(parameter_mode(config, fit_spec, k) == "fixed" for k in ("period_days", "t0", "radius_ratio", "a_over_rstar", "inclination_degrees"))
++    design_is_fixed = fixed_geometry_can_be_cached(config, fit_spec)
+     limb_darkening_is_fixed = all(parameter_mode(config, fit_spec, k) == "fixed" for k in ("q1", "q2"))
++    fixed_config = config_with_fixed_system_values(config, fit_spec)
+ 
+-    if orbital_is_fixed:
+-        fixed_visibility_samples = jnp.asarray(fixed_planet_visibility_samples(time, config), dtype=jnp.float64)
++    if design_is_fixed:
++        fixed_visibility_samples = jnp.asarray(fixed_planet_visibility_samples(time, config, fit_spec=fit_spec), dtype=jnp.float64)
+     else:
+         fixed_visibility_samples = None
+ 
+     if orbital_is_fixed and limb_darkening_is_fixed:
+-        fixed_stellar = jnp.asarray(fixed_stellar_model(time, config), dtype=jnp.float64)
++        fixed_stellar = jnp.asarray(fixed_stellar_model(time, fixed_config), dtype=jnp.float64)
+     else:
+         fixed_stellar = None
+ 
+@@ -205,7 +212,7 @@ def fit_fourier(time, flux, flux_err, config, fit_spec):
+             cosine_coefficients = jnp.zeros(0, dtype=jnp.float64)
+             sine_coefficients = jnp.zeros(0, dtype=jnp.float64)
+ 
+-        if orbital_is_fixed:
++        if design_is_fixed:
+             visibility_samples = fixed_visibility_samples
+         else:
+             visibility_flat = uniform_planet_visibility_jax(flat_time_jax, period, a_over_rstar, inclination, radius_ratio, t0, include_light_delay=config.compute.include_light_delay, stellar_radius_rsun=stellar_radius)
+diff --git a/fitting/inference.py b/fitting/inference.py
+index e65befe679b4916314d78e414d2033fe4705e652..86524b6a264ce9b9afd5ac62944686c01e515323 100644
+--- a/fitting/inference.py
++++ b/fitting/inference.py
+@@ -24,6 +24,7 @@ from numpyro.infer.util import initialize_model
+ 
+ from jax.flatten_util import ravel_pytree
+ from scipy.optimize import minimize
++from ..checkpoint_identity import fit_checkpoint_identity
+ from ..data_preprocessing.config import PARAMETER_GROUP
+ from robert_mapping.physics import (
+     disk_quadrature,
+@@ -280,14 +281,19 @@ def parameter_distribution(config, fit_spec, name):
+     kind = spec.distribution if spec else "auto"
+     if kind == "auto":
+         if name in ("q1", "q2") and (config.priors.limb_darkening is None or config.priors.limb_darkening.method == "uniform") and spec is None: kind = "uniform"
+-        elif name in ("radius_ratio", "a_over_rstar", "stellar_radius_rsun", "period_days"): kind = "truncated_normal"
++        elif name in ("radius_ratio", "a_over_rstar", "stellar_radius_rsun", "period_days", "r1"): kind = "truncated_normal"
+         elif name == "error_inflation": kind = "lognormal"
+         elif name in ("q1", "q2"): kind = "truncated_normal"
+         else: kind = "normal"
+     if kind == "uniform":
+-        if spec: return dist.Uniform(prior.mean, prior.std)
++        if spec:
++            if name == "r1" and float(prior.mean) <= 0.0:
++                raise ValueError("A fitted r1 uniform prior must have a positive lower bound.")
++            return dist.Uniform(prior.mean, prior.std)
+         return dist.Uniform(0.0, 1.0)
+     if prior is None: raise ValueError(f"Missing prior for fitted parameter {name}")
++    if name == "r1" and kind == "normal":
++        raise ValueError("A fitted r1 Normal prior has non-positive support; use auto, truncated_normal, uniform with a positive lower bound, or lognormal.")
+     if kind == "normal": return dist.Normal(prior.mean, prior.std)
+     if kind == "truncated_normal": return dist.TruncatedNormal(loc=prior.mean, scale=prior.std, low=0.0, high=1.0 if name in ("q1", "q2") else None)
+     if kind == "lognormal":
+@@ -304,7 +310,10 @@ def parameter_initial(config, fit_spec, name):
+     spec = fit_spec.parameters.individual.get(name)
+     if spec and spec.distribution == "uniform": return (spec.prior.mean + spec.prior.std) / 2
+     if name in ("q1", "q2") and spec is None and config.priors.limb_darkening.method == "uniform": return 0.5
+-    return float(parameter_prior(config, fit_spec, name).mean)
++    initial = float(parameter_prior(config, fit_spec, name).mean)
++    if name == "r1" and initial <= 0.0:
++        initial = max(float(parameter_prior(config, fit_spec, name).std) * 1.0e-3, np.finfo(np.float64).eps)
++    return initial
+ 
+ def sample_vector(config, fit_spec, name, default_distribution, size):
+     """Sample or fix a vector-valued map parameter, preserving its output name."""
+@@ -557,6 +566,11 @@ def apply_systematics_and_likelihood(astrophysical_flux, time, flux, flux_err, c
+     """Apply fitted/fixed systematics and error inflation, then define the Gaussian likelihood."""
+     time_relative = time - time[0]
+ 
++    if parameter_mode(config, fit_spec, "r1") == "fixed":
++        fixed_r1 = float(parameter_value(config, fit_spec, "r1"))
++        if not np.isfinite(fixed_r1) or fixed_r1 <= 0.0:
++            raise ValueError("The fixed r1 ramp time constant must be positive.")
++
+     c0, c1, r0, r1 = (sample_parameter(config, fit_spec, key) for key in ("c0", "c1", "r0", "r1"))
+     polynomial = 1.0 + c0 + c1 * time_relative
+     ramp = 1.0 + r0 * jnp.exp(-time_relative / r1)
+@@ -627,12 +641,37 @@ def run_nuts(model, initial_values, config, fit_spec, checkpoint_data=None):
+     """Run optional MAP initialization followed by NumPyro NUTS."""
+     optimize_first = bool(fit_option(config, fit_spec, "optimize_first", True))
+     seed = int(fit_spec.inference.get("seed", config.project.seed))
++    auto_converge = bool(fit_option(config, fit_spec, "auto_converge", False))
++    checkpoint_dir = fit_spec.inference.get("_checkpoint_dir")
++    checkpoint_path = None
++    checkpoint_identity = None
++    saved_checkpoint = None
++    resuming_checkpoint = False
++
++    if auto_converge:
++        if not checkpoint_dir:
++            raise ValueError("auto_converge requires a checkpoint directory supplied by main.py")
++        if checkpoint_data is None:
++            raise ValueError("auto_converge requires the time, flux and flux_err arrays for checkpoint validation.")
++        checkpoint_dir = Path(checkpoint_dir)
++        checkpoint_path = checkpoint_dir / "state.pkl"
++        checkpoint_identity = fit_checkpoint_identity(config, fit_spec, checkpoint_data, model=model)
++        if checkpoint_path.exists():
++            try:
++                with open(checkpoint_path, "rb") as handle:
++                    candidate = pickle.load(handle)
++            except (OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError, IndexError, KeyError, TypeError, ValueError) as exc:
++                print(f"Could not read NUTS checkpoint {checkpoint_path}: {exc}. Starting a new chain.")
++            else:
++                required = {"grouped_chunks", "diagnostic_chunks", "last_state", "total_draws"}
++                if isinstance(candidate, dict) and candidate.get("checkpoint_identity") == checkpoint_identity and required.issubset(candidate):
++                    saved_checkpoint = candidate
++                    resuming_checkpoint = True
++                else:
++                    print(f"NUTS checkpoint does not match the current data, fit settings, priors or source code; starting a new chain: {checkpoint_path}")
+ 
++    map_values = None if saved_checkpoint is None else saved_checkpoint.get("map_values")
+ 
+-
+-    map_values = None
+-
+-    resuming_checkpoint = bool(fit_option(config, fit_spec, "auto_converge", False)) and bool(fit_spec.inference.get("_checkpoint_dir")) and (Path(fit_spec.inference["_checkpoint_dir"]) / "state.pkl").exists()
+     if optimize_first and not resuming_checkpoint:
+         print("\n" + "=" * 60)
+         print("FINDING MAP SOLUTION BEFORE NUTS")
+@@ -708,8 +747,7 @@ def run_nuts(model, initial_values, config, fit_spec, checkpoint_data=None):
+     if init_strategy is not None:
+         kernel_kwargs["init_strategy"] = init_strategy
+ 
+-    checkpoint_dir = fit_spec.inference.get("_checkpoint_dir")
+-    if not bool(fit_option(config, fit_spec, "auto_converge", False)):
++    if not auto_converge:
+         kernel = NUTS(model, **kernel_kwargs)
+         mcmc = MCMC(
+             kernel,
+@@ -726,11 +764,7 @@ def run_nuts(model, initial_values, config, fit_spec, checkpoint_data=None):
+         diagnostics = {name: np.asarray(value) for name, value in mcmc.get_extra_fields().items()}
+         return samples, grouped_samples, diagnostics, map_values, mcmc
+ 
+-    if not checkpoint_dir:
+-        raise ValueError("auto_converge requires a checkpoint directory supplied by main.py")
+-    checkpoint_dir = Path(checkpoint_dir)
+     checkpoint_dir.mkdir(parents=True, exist_ok=True)
+-    checkpoint_path = checkpoint_dir / "state.pkl"
+     batch_draws = int(fit_option(config, fit_spec, "batch_draws", 1000))
+     max_draws = int(fit_option(config, fit_spec, "max_draws_per_chain", 20000))
+     min_draws = int(fit_option(config, fit_spec, "min_draws_per_chain", 1000))
+@@ -802,9 +836,8 @@ def run_nuts(model, initial_values, config, fit_spec, checkpoint_data=None):
+     total_draws = 0
+     completed_batches = 0
+     sampled_names, deterministic_names = model_site_names(model, seed)
+-    if checkpoint_path.exists():
+-        with open(checkpoint_path, "rb") as handle:
+-            saved = pickle.load(handle)
++    if saved_checkpoint is not None:
++        saved = saved_checkpoint
+         map_values = saved.get("map_values")
+         original_chunks = saved["grouped_chunks"]
+         completed_batches = int(saved.get("completed_batches", len(original_chunks)))
+@@ -864,6 +897,7 @@ def run_nuts(model, initial_values, config, fit_spec, checkpoint_data=None):
+ 
+         atomic_save({
+             "format_version": 2,
++            "checkpoint_identity": checkpoint_identity,
+             "map_values": map_values,
+             "sampled_parameter_names": list(sampled_names),
+             "grouped_chunks": combine_checkpoint_chunks(grouped_chunks),
+@@ -1044,4 +1078,4 @@ def json_safe(value):
+     if isinstance(value, (list, tuple)):
+         return [json_safe(item) for item in value]
+ 
+-    return value
+\ No newline at end of file
++    return value
+diff --git a/fitting/longitude_fit.py b/fitting/longitude_fit.py
+index 557cf3e0b6626ed2c6e8cfbcd5582372b225b842..de4a7f5a04ae7813bdd57e0dbb346e95dd3ccfb8 100644
+--- a/fitting/longitude_fit.py
++++ b/fitting/longitude_fit.py
+@@ -29,6 +29,11 @@ from .inference import (
+     validate_data,
+     planet_evaluation_time,
+ )
++from .resolved_geometry import (
++    config_with_fixed_system_values,
++    fixed_geometry_can_be_cached,
++    resolved_system_values,
++)
+ 
+ 
+ #####################################################
+@@ -91,12 +96,12 @@ def longitude_prior_vectors(config, degree):
+ ######## fixed-orbit hard design matrix #############
+ #####################################################
+ 
+-def build_fixed_longitude_design_matrix(time, config, degree):
++def build_fixed_longitude_design_matrix(time, config, degree, fit_spec=None):
+     """Build the exact hard-limb longitude design matrix for fixed geometry."""
+     time = np.asarray(time, dtype=np.float64)
+     degree = int(degree)
+ 
+-    values = system_values(config)
++    values = resolved_system_values(config, fit_spec)
+     quadrature = get_quadrature(config)
+ 
+     exposure_seconds = float(config.data.exposure_seconds)
+@@ -112,7 +117,7 @@ def build_fixed_longitude_design_matrix(time, config, degree):
+ 
+     design_samples = np.asarray(
+         longitude_eclipse_design_matrix(
+-            planet_evaluation_time(flat_time, values["period"], values["a_over_rstar"], values["inclination"], values["t0"], include_light_delay=config.compute.include_light_delay, stellar_radius_rsun=config.system.stellar_radius_rsun),
++            planet_evaluation_time(flat_time, values["period"], values["a_over_rstar"], values["inclination"], values["t0"], include_light_delay=config.compute.include_light_delay, stellar_radius_rsun=values["stellar_radius_rsun"]),
+             values["period"],
+             values["a_over_rstar"],
+             values["inclination"],
+@@ -236,12 +241,16 @@ def fit_longitude(time, flux, flux_err, config, fit_spec):
+     # With fixed orbital geometry the hard-limb longitude
+     # operator is constant throughout inference, so calculate
+     # it once rather than rebuilding it for every likelihood call.
+-    if orbital_is_fixed:
++    design_is_fixed = fixed_geometry_can_be_cached(config, fit_spec)
++    fixed_config = config_with_fixed_system_values(config, fit_spec)
++
++    if design_is_fixed:
+         fixed_design = jnp.asarray(
+             build_fixed_longitude_design_matrix(
+                 time,
+                 config,
+                 degree,
++                fit_spec=fit_spec,
+             ),
+             dtype=jnp.float64,
+         )
+@@ -254,7 +263,7 @@ def fit_longitude(time, flux, flux_err, config, fit_spec):
+         fixed_stellar = jnp.asarray(
+             fixed_stellar_model(
+                 time,
+-                config,
++                fixed_config,
+             ),
+             dtype=jnp.float64,
+         )
+@@ -325,7 +334,7 @@ def fit_longitude(time, flux, flux_err, config, fit_spec):
+         # Longitude eclipse design matrix
+         # ---------------------------------------------
+ 
+-        if orbital_is_fixed:
++        if design_is_fixed:
+             # Exact hard-limb quadrature is safe here because
+             # the occultation geometry is not being sampled.
+             design_matrix = fixed_design
+diff --git a/fitting/pixel_mapping.py b/fitting/pixel_mapping.py
+index 2f86c92e555f60c45309ada08a872a14e9b0ac1d..3b7e60037967f2acd451bb389c6ac9cee402ee59 100644
+--- a/fitting/pixel_mapping.py
++++ b/fitting/pixel_mapping.py
+@@ -10,11 +10,16 @@ import jax.numpy as jnp
+ import numpyro
+ import numpyro.distributions as dist
+ 
+-from robert_mapping.physics import fibonacci_pixels, ncoeff, pixels_to_harmonics, real_sph_harm_all, secondary_eclipse_design_matrix, sky_position, starry_pixel_transforms, stellar_transit_flux, subobserver_longitude
++from robert_mapping.physics import fibonacci_pixels, ncoeff, pixels_to_harmonics, real_sph_harm_all, sky_position, starry_pixel_transforms, stellar_transit_flux, subobserver_longitude
+ 
+ from .inference import apply_systematics_and_likelihood, common_initial_values, fixed_stellar_model, get_quadrature, make_fit_result, run_nuts, sample_or_fix_system, sample_parameter, parameter_mode, sample_vector, subsample_times, system_values, validate_data
+ from .inference import exposure_sample_times_jax, smooth_secondary_design_matrix_jax
+ from .inference import q_to_u
++from .resolved_geometry import (
++    config_with_fixed_system_values,
++    fixed_geometry_can_be_cached,
++)
++from .spherical_harmonic_fits import build_fixed_harmonic_design_matrix
+ 
+ #####################################################
+ ################ coefficient helpers ################
+@@ -191,22 +196,6 @@ def plot_pixel_projection(
+ 
+     plt.close(figure)
+ 
+-#####################################################
+-############ exact fixed-orbit geometry #############
+-#####################################################
+-
+-def build_fixed_harmonic_design_matrix(time, config, ydeg):
+-    """Build ROBERT's exact exposure-integrated spherical-harmonic eclipse operator."""
+-    values = system_values(config)
+-    quadrature = get_quadrature(config)
+-    sampled_time = subsample_times(time, float(config.data.exposure_seconds), int(config.compute.exposure_subsamples))
+-    flat_time = sampled_time.reshape(-1)
+-
+-    design_samples = np.asarray(secondary_eclipse_design_matrix(flat_time, values["period"], values["a_over_rstar"], values["inclination"], values["radius_ratio"], int(ydeg), values["t0"], theta0=np.pi, rotation_period=values["period"], subobserver_lat=np.deg2rad(90.0 - values["inclination"]), angle_unit="deg", quadrature=quadrature, light_delay=config.compute.include_light_delay, rstar_meters=(config.system.stellar_radius_rsun * 6.957e8 if config.compute.include_light_delay else None)), dtype=float)
+-    design_samples = design_samples.reshape(sampled_time.shape[0], sampled_time.shape[1], ncoeff(int(ydeg)))
+-
+-    return np.mean(design_samples, axis=1)
+-
+ #####################################################
+ ################### pixel prior ######################
+ #####################################################
+@@ -322,17 +311,18 @@ def fit_pixel(time, flux, flux_err, config, fit_spec):
+     occultation_softness = float(config.compute.occultation_softness)
+ 
+     orbital_is_fixed = all(parameter_mode(config, fit_spec, k) == "fixed" for k in ("period_days", "t0", "radius_ratio", "a_over_rstar", "inclination_degrees"))
++    design_is_fixed = fixed_geometry_can_be_cached(config, fit_spec)
+     limb_darkening_is_fixed = all(parameter_mode(config, fit_spec, k) == "fixed" for k in ("q1", "q2"))
++    fixed_config = config_with_fixed_system_values(config, fit_spec)
+ 
+-    if orbital_is_fixed:
+-        fixed_harmonic_design = jnp.asarray(build_fixed_harmonic_design_matrix(time, config, ydeg), dtype=jnp.float64)
+-
+-        if limb_darkening_is_fixed:
+-            fixed_stellar = jnp.asarray(fixed_stellar_model(time, config), dtype=jnp.float64)
+-        else:
+-            fixed_stellar = None
++    if design_is_fixed:
++        fixed_harmonic_design = jnp.asarray(build_fixed_harmonic_design_matrix(time, config, ydeg, fit_spec=fit_spec), dtype=jnp.float64)
+     else:
+         fixed_harmonic_design = None
++
++    if orbital_is_fixed and limb_darkening_is_fixed:
++        fixed_stellar = jnp.asarray(fixed_stellar_model(time, fixed_config), dtype=jnp.float64)
++    else:
+         fixed_stellar = None
+ 
+     prior_median, prior_log_sigma = pixel_prior(config, fit_spec)
+@@ -352,7 +342,7 @@ def fit_pixel(time, flux, flux_err, config, fit_spec):
+             stellar_samples = stellar_transit_flux(flat_time, period, a_over_rstar, inclination, radius_ratio, t0, u1=u1, u2=u2, angle_unit="deg", quadrature=quadrature)
+             stellar_model = jnp.mean(jnp.reshape(stellar_samples, sampled_time.shape), axis=1)
+ 
+-        if orbital_is_fixed:
++        if design_is_fixed:
+             harmonic_design = fixed_harmonic_design
+         else:
+             if exposure_seconds > 0.0 and exposure_subsamples > 1:
+diff --git a/fitting/resolved_geometry.py b/fitting/resolved_geometry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..af2d8e19e6a6261da37a72e0f03cf764fa4adb84
+--- /dev/null
++++ b/fitting/resolved_geometry.py
+@@ -0,0 +1,107 @@
++"""Resolve per-fit fixed geometry for eclipse-map forward models."""
++
++from __future__ import annotations
++
++from dataclasses import replace
++
++from ..data_preprocessing.config import PARAMETER_GROUP
++
++
++_GEOMETRY_PARAMETERS = {
++    "period_days": ("period_days", "period"),
++    "t0": ("transit_time", "t0"),
++    "radius_ratio": ("radius_ratio", "radius_ratio"),
++    "a_over_rstar": ("a_over_rstar", "a_over_rstar"),
++    "inclination_degrees": ("inclination_degrees", "inclination"),
++    "stellar_radius_rsun": ("stellar_radius_rsun", "stellar_radius_rsun"),
++    "q1": ("limb_darkening_q1", "q1"),
++    "q2": ("limb_darkening_q2", "q2"),
++}
++
++
++def _parameter_mode(fit_spec, name):
++    if fit_spec is None:
++        return "fixed"
++
++    setting = fit_spec.parameters.individual.get(name)
++    if setting is not None:
++        return setting.mode
++    if name in ("period_days", "stellar_radius_rsun"):
++        return "fixed"
++    return getattr(fit_spec.parameters, PARAMETER_GROUP[name])
++
++
++def resolved_system_values(config, fit_spec=None):
++    """Return system values with fixed per-fit overrides applied.
++
++    The result uses the same keys as ``inference.system_values``. Fitted
++    parameters keep the configured reference value because callers use this
++    mapping only to build a fixed operator.
++    """
++    system = config.system
++    values = {
++        "period": float(system.period_days),
++        "t0": float(system.transit_time),
++        "a_over_rstar": float(system.a_over_rstar),
++        "radius_ratio": float(system.radius_ratio),
++        "inclination": float(system.inclination_degrees),
++        "planet_flux_ratio": float(system.planet_flux_ratio),
++        "q1": float(system.limb_darkening_q1),
++        "q2": float(system.limb_darkening_q2),
++        "stellar_radius_rsun": (
++            None if system.stellar_radius_rsun is None
++            else float(system.stellar_radius_rsun)
++        ),
++    }
++
++    if fit_spec is None:
++        return values
++
++    for parameter, (_, value_key) in _GEOMETRY_PARAMETERS.items():
++        setting = fit_spec.parameters.individual.get(parameter)
++        if setting is not None and setting.mode == "fixed":
++            values[value_key] = float(setting.value)
++
++    return values
++
++
++def config_with_fixed_system_values(config, fit_spec):
++    """Return config with explicit per-fit fixed system values applied.
++
++    Only ``config.system`` is replaced. Data exposure and compute settings
++    remain unchanged.
++    """
++    updates = {}
++    for parameter, (system_key, _) in _GEOMETRY_PARAMETERS.items():
++        setting = fit_spec.parameters.individual.get(parameter)
++        if setting is not None and setting.mode == "fixed":
++            updates[system_key] = float(setting.value)
++
++    if not updates:
++        return config
++    return replace(config, system=replace(config.system, **updates))
++
++
++def fixed_geometry_can_be_cached(config, fit_spec):
++    """Return whether all values used by the eclipse operator are fixed."""
++    orbital_parameters = (
++        "period_days", "t0", "radius_ratio",
++        "a_over_rstar", "inclination_degrees",
++    )
++    if any(_parameter_mode(fit_spec, name) != "fixed" for name in orbital_parameters):
++        return False
++
++    if (
++        config.compute.include_light_delay
++        and _parameter_mode(fit_spec, "stellar_radius_rsun") != "fixed"
++    ):
++        return False
++
++    return True
++
++
++__all__ = [
++    "config_with_fixed_system_values",
++    "fixed_geometry_can_be_cached",
++    "resolved_system_values",
++]
+diff --git a/fitting/spherical_harmonic_fits.py b/fitting/spherical_harmonic_fits.py
+index 0d2d6d566978a8b313f0d35e3c9a74951c5dcfa4..ff6217095ed86560b33c7aea1e8648b2b6f592b5 100644
+--- a/fitting/spherical_harmonic_fits.py
++++ b/fitting/spherical_harmonic_fits.py
+@@ -14,6 +14,11 @@ from .inference import apply_systematics_and_likelihood, common_initial_values,
+ from .inference import fixed_stellar_model, get_quadrature
+ from .inference import exposure_sample_times_jax, smooth_secondary_design_matrix_jax
+ from .inference import q_to_u
++from .resolved_geometry import (
++    config_with_fixed_system_values,
++    fixed_geometry_can_be_cached,
++    resolved_system_values,
++)
+ 
+ #####################################################
+ ################ coefficient helpers ################
+@@ -56,9 +61,9 @@ def harmonic_prior_vectors(config, ydeg):
+ ############ exact fixed-orbit geometry #############
+ #####################################################
+ 
+-def build_fixed_harmonic_design_matrix(time, config, ydeg):
++def build_fixed_harmonic_design_matrix(time, config, ydeg, fit_spec=None):
+     """Build ROBERT's exact exposure-integrated spherical-harmonic eclipse operator."""
+-    values = system_values(config)
++    values = resolved_system_values(config, fit_spec)
+     quadrature = get_quadrature(config)
+     sampled_time = subsample_times(time, float(config.data.exposure_seconds), int(config.compute.exposure_subsamples))
+     flat_time = sampled_time.reshape(-1)
+@@ -72,7 +77,7 @@ def build_fixed_harmonic_design_matrix(time, config, ydeg):
+             angle_unit="deg", quadrature=quadrature, 
+             light_delay=config.compute.include_light_delay,
+             rstar_meters=(None if not config.compute.include_light_delay
+-                else config.system.stellar_radius_rsun * 6.957e8),), dtype=float)
++                else values["stellar_radius_rsun"] * 6.957e8),), dtype=float)
+     design_samples = design_samples.reshape(sampled_time.shape[0], sampled_time.shape[1], ncoeff(int(ydeg)))
+ 
+     return np.mean(design_samples, axis=1)
+@@ -114,17 +119,18 @@ def fit_spherical_harmonic(time, flux, flux_err, config, fit_spec):
+     occultation_softness = float(config.compute.occultation_softness)
+ 
+     orbital_is_fixed = all(parameter_mode(config, fit_spec, k) == "fixed" for k in ("period_days", "t0", "radius_ratio", "a_over_rstar", "inclination_degrees"))
++    design_is_fixed = fixed_geometry_can_be_cached(config, fit_spec)
+     limb_darkening_is_fixed = all(parameter_mode(config, fit_spec, k) == "fixed" for k in ("q1", "q2"))
++    fixed_config = config_with_fixed_system_values(config, fit_spec)
+ 
+-    if orbital_is_fixed:
+-        fixed_design = jnp.asarray(build_fixed_harmonic_design_matrix(time, config, ydeg), dtype=jnp.float64)
+-
+-        if limb_darkening_is_fixed:
+-            fixed_stellar = jnp.asarray(fixed_stellar_model(time, config), dtype=jnp.float64)
+-        else:
+-            fixed_stellar = None
++    if design_is_fixed:
++        fixed_design = jnp.asarray(build_fixed_harmonic_design_matrix(time, config, ydeg, fit_spec=fit_spec), dtype=jnp.float64)
+     else:
+         fixed_design = None
++
++    if orbital_is_fixed and limb_darkening_is_fixed:
++        fixed_stellar = jnp.asarray(fixed_stellar_model(time, fixed_config), dtype=jnp.float64)
++    else:
+         fixed_stellar = None
+ 
+     def model():
+@@ -141,7 +147,7 @@ def fit_spherical_harmonic(time, flux, flux_err, config, fit_spec):
+             stellar_samples = stellar_transit_flux(flat_time, period, a_over_rstar, inclination, radius_ratio, t0, u1=u1, u2=u2, angle_unit="deg", quadrature=quadrature)
+             stellar_model = jnp.mean(jnp.reshape(stellar_samples, sampled_time.shape), axis=1)
+ 
+-        if orbital_is_fixed:
++        if design_is_fixed:
+             design_matrix = fixed_design
+         else:
+             if exposure_seconds > 0.0 and exposure_subsamples > 1:
+diff --git a/k_folds/functions.py b/k_folds/functions.py
+index 7d0d0f13cffc459277638cf318cb016ec3709b60..efe275c7d6d01741957b17cf5c664aa6b9b923fe 100644
+--- a/k_folds/functions.py
++++ b/k_folds/functions.py
+@@ -314,7 +314,7 @@ def checkpoint_sample_key(name: str) -> str:
+     """Return the NPZ key used for one posterior variable."""
+     return f"sample__{name}"
+ 
+-def save_fold_checkpoint(path: Path, degree: int, alpha: float | None, fold_index: int, kfold, heldout_indices: np.ndarray, result: dict[str, Any]) -> None:
++def save_fold_checkpoint(path: Path, degree: int, alpha: float | None, fold_index: int, kfold, heldout_indices: np.ndarray, result: dict[str, Any], checkpoint_identity: str | None = None) -> None:
+     """Save a compact, resumable K-fold checkpoint."""
+     saved_alpha = np.nan if alpha is None else float(alpha)
+     arrays = {
+@@ -327,6 +327,8 @@ def save_fold_checkpoint(path: Path, degree: int, alpha: float | None, fold_inde
+         "pointwise_elpd": np.asarray(result["pointwise_elpd"], dtype=float),
+         "divergences": np.asarray(int(result["divergences"])),
+     }
++    if checkpoint_identity is not None:
++        arrays["checkpoint_identity"] = np.asarray(str(checkpoint_identity))
+     path = Path(path)
+     path.parent.mkdir(parents=True, exist_ok=True)
+     temporary_path = path.with_name(path.stem + "_tmp.npz")
+@@ -349,6 +351,7 @@ def load_fold_checkpoint(path: Path) -> dict[str, Any]:
+             "samples": {},
+             "map_values": {},
+             "diagnostics": {},
++            "checkpoint_identity": str(data["checkpoint_identity"].item()) if "checkpoint_identity" in data else None,
+         }
+         if "full_flux_samples" in data:
+             checkpoint["full_flux_samples"] = np.asarray(data["full_flux_samples"], dtype=float)
+@@ -377,10 +380,13 @@ def load_fold_checkpoint_summary(path: Path) -> dict[str, Any]:
+             "heldout_indices": np.asarray(data["heldout_indices"], dtype=int),
+             "fold_elpd": float(data["fold_elpd"]),
+             "divergences": int(data["divergences"]),
++            "checkpoint_identity": str(data["checkpoint_identity"].item()) if "checkpoint_identity" in data else None,
+         }
+ 
+-def checkpoint_matches_fold(checkpoint: dict[str, Any], degree: int, alpha: float | None, fold_index: int, kfold, heldout_indices: np.ndarray) -> bool:
+-    """Check that a checkpoint corresponds to the requested degree/alpha/fold."""
++def checkpoint_matches_fold(checkpoint: dict[str, Any], degree: int, alpha: float | None, fold_index: int, kfold, heldout_indices: np.ndarray, expected_identity: str | None = None) -> bool:
++    """Check that a checkpoint matches the requested fit inputs and fold."""
++    if not expected_identity or checkpoint.get("checkpoint_identity") != str(expected_identity):
++        return False
+     if int(checkpoint["degree"]) != int(degree):
+         return False
+     if alpha is None:
+@@ -428,4 +434,4 @@ def plot_fold(output: Path, degree: int, alpha: float | None, fold_index: int, t
+ 
+     figure.tight_layout()
+     figure.savefig(fold_plot_path(output, degree, alpha, fold_index), dpi=180)
+-    plt.close(figure)
+\ No newline at end of file
++    plt.close(figure)
+diff --git a/k_folds/kfold_fits.py b/k_folds/kfold_fits.py
+index 3ddee4dd17693fd10f472ca48fc9978dd1d0d606..e514c8036ab17f027e0c6f84a8a4cd3227aadcfe 100644
+--- a/k_folds/kfold_fits.py
++++ b/k_folds/kfold_fits.py
+@@ -7,7 +7,7 @@ from dataclasses import replace
+ import numpy as np
+ import jax.numpy as jnp
+ 
+-from robert_mapping.physics import longitude_eclipse_design_matrix, ncoeff, stellar_transit_flux
++from robert_mapping.physics import ncoeff, stellar_transit_flux
+ 
+ from .functions import calc_elpd_i
+ 
+@@ -15,8 +15,11 @@ from ..fitting.inference import exposure_sample_times_jax, fixed_stellar_model,
+ from ..fitting.fourier_fit import fit_fourier, fixed_planet_visibility_samples, fourier_planet_flux_jax, uniform_planet_visibility_jax
+ from ..fitting.spherical_harmonic_fits import build_fixed_harmonic_design_matrix, fit_spherical_harmonic
+ from ..fitting.pixel_mapping import fit_pixel
+-from ..fitting.longitude_fit import fit_longitude
+ from ..fitting.inference import q_to_u
++from ..fitting.resolved_geometry import (
++    config_with_fixed_system_values,
++    fixed_geometry_can_be_cached,
++)
+ 
+ #####################################################
+ ################ common helpers #####################
+@@ -109,7 +112,8 @@ def predict_stellar_full(time, config, fit_spec, samples):
+     limb_darkening_is_fixed = limb_fixed(config, fit_spec)
+ 
+     if orbital_is_fixed and limb_darkening_is_fixed:
+-        stellar = np.asarray(fixed_stellar_model(time, config), dtype=float)
++        fixed_config = config_with_fixed_system_values(config, fit_spec)
++        stellar = np.asarray(fixed_stellar_model(time, fixed_config), dtype=float)
+         return np.broadcast_to(stellar[None, :], (n_samples, len(time)))
+         #return np.repeat(stellar[None, :], n_samples, axis=0)
+ 
+@@ -281,11 +285,11 @@ def predict_fourier_full(time, config, fit_spec, result, time_reference=None):
+         int(config.compute.exposure_subsamples),
+     )
+ 
+-    orbital_is_fixed = orbital_fixed(config, fit_spec)
++    design_is_fixed = fixed_geometry_can_be_cached(config, fit_spec)
+ 
+-    if orbital_is_fixed:
++    if design_is_fixed:
+         fixed_visibility = jnp.asarray(
+-            fixed_planet_visibility_samples(time, config),
++            fixed_planet_visibility_samples(time, config, fit_spec=fit_spec),
+             dtype=jnp.float64,
+         )
+ 
+@@ -303,7 +307,7 @@ def predict_fourier_full(time, config, fit_spec, result, time_reference=None):
+     for sample_index in range(n_samples):
+         period = posterior_scalar(samples, config, fit_spec, "period_days", sample_index)
+         t0, a_over_rstar, inclination, radius_ratio = (posterior_scalar(samples, config, fit_spec, k, sample_index) for k in ("t0", "a_over_rstar", "inclination_degrees", "radius_ratio"))
+-        if orbital_is_fixed: visibility = fixed_visibility
++        if design_is_fixed: visibility = fixed_visibility
+         else:
+             visibility_flat = uniform_planet_visibility_jax(flat_time, period, a_over_rstar, inclination, radius_ratio, t0, include_light_delay=config.compute.include_light_delay, stellar_radius_rsun=posterior_scalar(samples, config, fit_spec, "stellar_radius_rsun", sample_index))
+             visibility = jnp.reshape(visibility_flat, sampled_time.shape)
+@@ -367,16 +371,47 @@ def predict_longitude_full(time, config, fit_spec, result, time_reference=None):
+     if not orbital_fixed(config, fit_spec):
+         raise ValueError("Longitude full prediction currently requires fixed orbital geometry.")
+ 
+-    values = system_values(config)
+     degree = int(fit_spec.degree)
+-    quadrature = get_quadrature(config)
+-    sampled_time = subsample_times(time, float(config.data.exposure_seconds), int(config.compute.exposure_subsamples))
+-    flat_time = sampled_time.reshape(-1)
+ 
+-    design_samples = np.asarray(longitude_eclipse_design_matrix(planet_evaluation_time(flat_time, values["period"], values["a_over_rstar"], values["inclination"], values["t0"], include_light_delay=config.compute.include_light_delay, stellar_radius_rsun=config.system.stellar_radius_rsun), values["period"], values["a_over_rstar"], values["inclination"], values["radius_ratio"], degree=degree, t0=values["t0"], theta0=np.pi, rotation_period=values["period"], subobserver_lat=np.deg2rad(90.0 - values["inclination"]), angle_unit="deg", quadrature=quadrature), dtype=float)
+-    design_samples = design_samples.reshape(sampled_time.shape[0], sampled_time.shape[1], 1 + 2 * degree)
+-    design_matrix = np.mean(design_samples, axis=1)
+-    planet_samples = coefficients @ design_matrix.T
++    if fixed_geometry_can_be_cached(config, fit_spec):
++        from ..fitting.longitude_fit import build_fixed_longitude_design_matrix
++
++        design_matrix = build_fixed_longitude_design_matrix(
++            time, config, degree, fit_spec=fit_spec,
++        )
++        planet_samples = coefficients @ design_matrix.T
++    else:
++        from ..fitting.inference import smooth_longitude_design_matrix_jax
++
++        time_jax = jnp.asarray(time, dtype=jnp.float64)
++        exposure_seconds = float(config.data.exposure_seconds)
++        exposure_subsamples = int(config.compute.exposure_subsamples)
++        sampled_time, flat_time = exposure_sample_times_jax(
++            time_jax, exposure_seconds, exposure_subsamples,
++        )
++        quadrature = get_quadrature(config)
++        softness = float(config.compute.occultation_softness)
++        planet_draws = []
++        for sample_index in range(coefficients.shape[0]):
++            period = posterior_scalar(samples, config, fit_spec, "period_days", sample_index)
++            t0, a_over_rstar, inclination, radius_ratio = (
++                posterior_scalar(samples, config, fit_spec, name, sample_index)
++                for name in ("t0", "a_over_rstar", "inclination_degrees", "radius_ratio")
++            )
++            design_flat = smooth_longitude_design_matrix_jax(
++                flat_time, period, a_over_rstar, inclination, radius_ratio,
++                t0, degree, quadrature, softness,
++                include_light_delay=config.compute.include_light_delay,
++                stellar_radius_rsun=posterior_scalar(samples, config, fit_spec, "stellar_radius_rsun", sample_index),
++            )
++            design_matrix = jnp.mean(
++                jnp.reshape(design_flat, (*sampled_time.shape, 1 + 2 * degree)),
++                axis=1,
++            )
++            planet_draws.append(
++                np.asarray(design_matrix @ jnp.asarray(coefficients[sample_index], dtype=jnp.float64), dtype=float)
++            )
++        planet_samples = np.asarray(planet_draws, dtype=float)
+     stellar_samples = predict_stellar_full(time, config, fit_spec, samples)
+     astrophysical_samples = stellar_samples + planet_samples
+     return apply_systematics_full(astrophysical_samples, time, config, fit_spec, samples, time_reference=time_reference)
+@@ -402,9 +437,9 @@ def predict_spherical_harmonic_full(time, config, fit_spec, result, time_referen
+         samples,
+     )
+ 
+-    orbital_is_fixed = orbital_fixed(config, fit_spec)
++    design_is_fixed = fixed_geometry_can_be_cached(config, fit_spec)
+ 
+-    if orbital_is_fixed:
++    if design_is_fixed:
+         from ..fitting.spherical_harmonic_fits import build_fixed_harmonic_design_matrix
+ 
+         design_matrix = np.asarray(
+@@ -412,6 +447,7 @@ def predict_spherical_harmonic_full(time, config, fit_spec, result, time_referen
+                 time,
+                 config,
+                 int(fit_spec.degree),
++                fit_spec=fit_spec,
+             ),
+             dtype=float,
+         )
+@@ -544,12 +580,9 @@ def predict_pixel_full(time, config, fit_spec, result, time_reference=None):
+         samples,
+     )
+ 
+-    orbital_is_fixed = (
+-        fit_spec.parameters.orbital
+-        == "fixed"
+-    )
++    design_is_fixed = fixed_geometry_can_be_cached(config, fit_spec)
+ 
+-    if orbital_is_fixed:
++    if design_is_fixed:
+         from ..fitting.pixel_mapping import build_fixed_harmonic_design_matrix
+ 
+         design_matrix = np.asarray(
+@@ -557,6 +590,7 @@ def predict_pixel_full(time, config, fit_spec, result, time_reference=None):
+                 time,
+                 config,
+                 int(fit_spec.degree),
++                fit_spec=fit_spec,
+             ),
+             dtype=float,
+         )
+@@ -691,6 +725,8 @@ def kfold_fourier(time, flux, flux_err, config, fit_spec, heldout_indices):
+ 
+ def kfold_longitude(time, flux, flux_err, config, fit_spec, heldout_indices):
+     """Fit one longitude K-fold and score held-out observations."""
++    from ..fitting.longitude_fit import fit_longitude
++
+     time = np.asarray(time, dtype=float)
+     flux = np.asarray(flux, dtype=float)
+     flux_err = np.asarray(flux_err, dtype=float)
+@@ -762,4 +798,4 @@ __all__ = [
+     "kfold_longitude",
+     "kfold_spherical_harmonic",
+     "kfold_pixel",
+-]
+\ No newline at end of file
++]
+diff --git a/main.py b/main.py
+index e62c00671f972d9f384b20da9dd62aeb89c72f25..0caee57a5d0bd41a3e5f77cbd4a63356d3c18831 100644
+--- a/main.py
++++ b/main.py
+@@ -73,13 +73,11 @@ from .data_preprocessing.clean_dataset import clean_dataset
+ from .data_preprocessing.config import load_config
+ from .data_preprocessing.preprocessing import load_and_preprocess_data, preprocess_data
+ from .fitting.fourier_fit import fit_fourier
+-from .fitting.longitude_fit import fit_longitude
+ from .fitting.inference import get_quadrature, save_fit_result
+ from .fitting.pixel_mapping import fit_pixel
+ from .fitting.spherical_harmonic_fits import fit_spherical_harmonic
++from .checkpoint_identity import fit_checkpoint_identity
+ from .k_folds.functions import alpha_name, calc_kfolds, checkpoint_matches_fold, fold_checkpoint_path, fold_indices, load_fold_checkpoint_summary, plot_fold, save_fold_checkpoint
+-from .k_folds.kfold_fits import kfold_fourier, kfold_longitude, kfold_pixel, kfold_spherical_harmonic
+-from .results_analysis.comparisons import compare_fits
+ from .results_analysis.stats import calculate_stats
+ from .simulations.generate_map import generate_maps
+ from .simulations.simulate_data import generate_astrophysical_models, generate_noisy_simulations
+@@ -119,6 +117,7 @@ def run_standard_fit(config, fit_spec, time, flux, flux_err):
+     if fit_spec.type == "fourier":
+         return fit_fourier(time, flux, flux_err, config, fit_spec)
+     if fit_spec.type == "longitude":
++        from .fitting.longitude_fit import fit_longitude
+         return fit_longitude(time, flux, flux_err, config, fit_spec)
+     if fit_spec.type == "spherical_harmonic":
+         return fit_spherical_harmonic(time, flux, flux_err, config, fit_spec)
+@@ -171,6 +170,8 @@ def run_cross_validation(config, fit_spec, time, flux, flux_err, fit_directory):
+             cv_fit_spec = replace(fit_spec, regularization=regularization)
+             print(f"\nMODEL: l={fit_spec.degree}, alpha={alpha:g}")
+ 
++        identity = fit_checkpoint_identity(config, cv_fit_spec, (time, flux, flux_err))
++
+         model_directory = cross_validation_directory / (f"l{fit_spec.degree}" if alpha is None else f"l{fit_spec.degree}_alpha{alpha_name(alpha)}")
+         print(f"Checkpoint directory: {model_directory}")
+ 
+@@ -188,7 +189,7 @@ def run_cross_validation(config, fit_spec, time, flux, flux_err, fit_directory):
+                     print(f"Could not load checkpoint {checkpoint}: {exc}")
+                     print("Rerunning this fold.")
+                 else:
+-                    if checkpoint_matches_fold(saved, fit_spec.degree, alpha, fold_index, kfold, heldout_indices):
++                    if checkpoint_matches_fold(saved, fit_spec.degree, alpha, fold_index, kfold, heldout_indices, expected_identity=identity):
+                         print(f"Loading completed fold: {checkpoint}")
+                         fold_elpd[alpha_index, fold_index] = float(saved["fold_elpd"])
+                         divergences[alpha_index, fold_index] = int(saved["divergences"])
+@@ -196,12 +197,16 @@ def run_cross_validation(config, fit_spec, time, flux, flux_err, fit_directory):
+                     print(f"Checkpoint does not match current model/fold; rerunning: {checkpoint}")
+ 
+             if fit_spec.type == "fourier":
++                from .k_folds.kfold_fits import kfold_fourier
+                 result = kfold_fourier(time, flux, flux_err, config, cv_fit_spec, heldout_indices)
+             elif fit_spec.type == "longitude":
++                from .k_folds.kfold_fits import kfold_longitude
+                 result = kfold_longitude(time, flux, flux_err, config, cv_fit_spec, heldout_indices)
+             elif fit_spec.type == "spherical_harmonic":
++                from .k_folds.kfold_fits import kfold_spherical_harmonic
+                 result = kfold_spherical_harmonic(time, flux, flux_err, config, cv_fit_spec, heldout_indices)
+             elif fit_spec.type == "pixel":
++                from .k_folds.kfold_fits import kfold_pixel
+                 result = kfold_pixel(time, flux, flux_err, config, cv_fit_spec, heldout_indices)
+             else:
+                 raise ValueError(f"Unknown fit type: {fit_spec.type!r}")
+@@ -211,7 +216,7 @@ def run_cross_validation(config, fit_spec, time, flux, flux_err, fit_directory):
+             fold_elpd[alpha_index, fold_index] = fold_elpd_value
+             divergences[alpha_index, fold_index] = divergences_value
+ 
+-            save_fold_checkpoint(checkpoint, fit_spec.degree, alpha, fold_index, kfold, heldout_indices, result)
++            save_fold_checkpoint(checkpoint, fit_spec.degree, alpha, fold_index, kfold, heldout_indices, result, checkpoint_identity=identity)
+             plot_fold(cross_validation_directory, fit_spec.degree, alpha, fold_index, time, flux, flux_err, heldout_indices, fold_info)
+ 
+             print(f"Fold ELPD: {fold_elpd_value:.8g}")
+@@ -426,6 +431,7 @@ def run_fits(config, time=None, flux=None, flux_err=None, output_directory=None,
+         if not analyse:
+             print("Comparison requested, so calculating any missing fit statistics first.")
+ 
++        from .results_analysis.comparisons import compare_fits
+         compare_fits(output_directory)
+ 
+     return results
+@@ -607,6 +613,7 @@ def run_stats(fit_directory):
+ 
+ def run_comparisons(output_directory):
+     """Create comparisons.xlsx for all fits in one existing output directory."""
++    from .results_analysis.comparisons import compare_fits
+     return compare_fits(output_directory)
+ 
+ 
+@@ -687,4 +694,4 @@ def main():
+ 
+ 
+ if __name__ == "__main__":
+-    main()
+\ No newline at end of file
++    main()
+diff --git a/results_analysis/stats.py b/results_analysis/stats.py
+index 968c38f56b471b7e2bcaa02b3f1dc40d47b8fb78..280581724f0a1e49e6c4843bf6ad36e377ad9ac1 100644
+--- a/results_analysis/stats.py
++++ b/results_analysis/stats.py
+@@ -4,15 +4,19 @@ from __future__ import annotations
+ 
+ import argparse
+ import csv
++import importlib.util
+ import json
+ from pathlib import Path
+ 
+ import matplotlib.pyplot as plt
+ import numpy as np
+ 
+-from robert_mapping.physics import evaluate_longitude_map, render_map
++from robert_mapping.physics import render_map
+ import arviz as az
+-import corner
++try:
++    import corner
++except ImportError:
++    corner = None
+ from matplotlib.colors import Normalize
+ from scipy.ndimage import gaussian_filter
+ 
+@@ -25,6 +29,72 @@ PLUM = "plum"
+ DARKSLATEBLUE = "darkslateblue"
+ PURPLE_CMAP = plt.get_cmap("Purples_r")
+ 
++
++def _apply_wasp15b_style():
++    """Apply the reusable WASP-15b style, with a portable local fallback."""
++    style_path = Path.home() / ".codex" / "plotting" / "wasp15b_plot_style.py"
++    if style_path.is_file():
++        spec = importlib.util.spec_from_file_location(
++            "_my_tools_wasp15b_plot_style", style_path
++        )
++        if spec is not None and spec.loader is not None:
++            module = importlib.util.module_from_spec(spec)
++            spec.loader.exec_module(module)
++            module.apply_style()
++            return module.style_axis
++
++    from matplotlib.ticker import AutoMinorLocator
++
++    plt.rcParams.update(
++        {
++            "font.family": "DejaVu Sans",
++            "mathtext.fontset": "stix",
++            "font.size": 8.0,
++            "axes.labelsize": 8.0,
++            "xtick.labelsize": 7.0,
++            "ytick.labelsize": 7.0,
++            "legend.fontsize": 7.5,
++            "axes.linewidth": 0.7,
++            "axes.edgecolor": "black",
++            "text.color": "black",
++            "axes.labelcolor": "black",
++            "xtick.color": "black",
++            "ytick.color": "black",
++            "xtick.major.width": 0.7,
++            "ytick.major.width": 0.7,
++            "xtick.minor.width": 0.5,
++            "ytick.minor.width": 0.5,
++            "xtick.direction": "in",
++            "ytick.direction": "in",
++            "xtick.top": True,
++            "ytick.right": True,
++            "axes.grid": False,
++            "legend.frameon": False,
++            "figure.facecolor": "white",
++            "axes.facecolor": "white",
++            "savefig.facecolor": "white",
++            "pdf.fonttype": 42,
++            "ps.fonttype": 42,
++            "svg.fonttype": "none",
++        }
++    )
++
++    def style_axis(axis):
++        axis.grid(False)
++        for spine in axis.spines.values():
++            spine.set_visible(True)
++            spine.set_color("black")
++            spine.set_linewidth(0.7)
++        axis.tick_params(which="both", direction="in", top=True, right=True, pad=2.0)
++        axis.tick_params(which="major", length=3.0, width=0.7)
++        axis.tick_params(which="minor", length=1.5, width=0.5)
++        if axis.get_xscale() == "linear":
++            axis.xaxis.set_minor_locator(AutoMinorLocator(2))
++        if axis.get_yscale() == "linear":
++            axis.yaxis.set_minor_locator(AutoMinorLocator(2))
++
++    return style_axis
++
+ plt.rcParams.update({
+     "figure.dpi": 110,
+     "axes.grid": True,
+@@ -174,13 +244,22 @@ def load_fit(fit_directory):
+ 
+ def detect_fit_type(data):
+     """Determine the saved fit type."""
+-    fit_type = data["metadata"].get("fit_type")
++    metadata = data["metadata"]
++    fit_type = metadata.get("fit_type")
+ 
+     if fit_type in {"fourier", "longitude", "spherical_harmonic", "pixel"}:
+         return fit_type
+ 
++    nested_metadata = metadata.get("metadata", {})
++    if isinstance(nested_metadata, dict):
++        nested_fit_type = nested_metadata.get("fit_type")
++        if nested_fit_type in {"fourier", "longitude", "spherical_harmonic", "pixel"}:
++            return nested_fit_type
++
+     posterior = data["posterior"]
+-    fit_name = str(data["metadata"].get("name", data["directory"].name)).lower()
++    directory = data.get("directory")
++    default_name = directory.name if isinstance(directory, Path) else ""
++    fit_name = str(metadata.get("name", default_name)).lower()
+ 
+     if "pixels" in posterior:
+         return "pixel"
+@@ -189,18 +268,44 @@ def detect_fit_type(data):
+         return "fourier"
+ 
+     if "coefficients" in posterior:
+-        if fit_name.startswith("longitude_") or "longitude" in fit_name:
++        if "longitude" in fit_name:
+             return "longitude"
++        if "spherical" in fit_name or "harmonic" in fit_name:
++            return "spherical_harmonic"
+ 
+         coefficient_count = int(np.asarray(posterior["coefficients"]).shape[-1])
+-        degree = data["metadata"].get("degree")
+-
+-        if degree is not None and coefficient_count == 1 + 2 * int(degree):
+-            return "longitude"
+-
++        if isinstance(nested_metadata, dict):
++            if nested_metadata.get("longitude_degree") is not None:
++                return "longitude"
++            if nested_metadata.get("ydeg") is not None:
++                return "spherical_harmonic"
++
++        degree = metadata.get("degree")
++        longitude_match = (
++            degree is not None
++            and coefficient_count == 1 + 2 * int(degree)
++        )
+         ydeg = int(round(np.sqrt(coefficient_count))) - 1
++        spherical_shape_match = (ydeg + 1) ** 2 == coefficient_count
++        spherical_match = (
++            spherical_shape_match
++            and (degree is None or ydeg == int(degree))
++        )
++        longitude_possible = longitude_match or (
++            degree is None and coefficient_count % 2 == 1
++        )
+ 
+-        if (ydeg + 1) ** 2 == coefficient_count:
++        if (longitude_match and spherical_match) or (
++            degree is None and longitude_possible and spherical_shape_match
++        ):
++            raise ValueError(
++                "Could not determine fit type: this coefficient archive is "
++                "compatible with both longitude and spherical-harmonic fits. "
++                "Add an explicit fit_type, degree, or unambiguous fit name."
++            )
++        if longitude_match:
++            return "longitude"
++        if spherical_match:
+             return "spherical_harmonic"
+ 
+     raise ValueError("Could not determine fit type from metadata or posterior.")
+@@ -501,6 +606,8 @@ def plot_posterior_distributions(data, stats_directory):
+ 
+ def plot_corner_plots(data, stats_directory):
+     """Generate grouped corner plots for posterior parameters."""
++    if corner is None:
++        return
+     parameters = scalar_chain_samples(data)
+ 
+     output_directory = stats_directory / "corners"
+@@ -578,6 +685,8 @@ def plot_corner_plots(data, stats_directory):
+ 
+ def plot_chain_corner(data, stats_directory):
+     """Overlay individual chains in corner plots."""
++    if corner is None:
++        return
+     parameters = scalar_chain_samples(data)
+ 
+     names = [
+@@ -917,7 +1026,7 @@ def plot_residual_histogram(data, stats_directory):
+ #####################################################
+ 
+ def map_positivity_statistics(maps):
+-    """Check positivity of the median map and its 1-sigma lower bound."""
++    """Check map positivity from posterior quantiles and complete draws."""
+     maps = np.asarray(maps, dtype=float)
+ 
+     if maps.ndim < 2:
+@@ -935,14 +1044,15 @@ def map_positivity_statistics(maps):
+             "Map samples contain non-finite brightness values."
+         )
+ 
+-    median_map = np.median(maps, axis=0)
+-    standard_deviation = np.std(maps, axis=0, ddof=1)
+-
+-    lower_1sigma = median_map - standard_deviation
++    lower_1sigma, median_map = np.quantile(maps, [0.16, 0.50], axis=0)
++    minimum_by_draw = np.min(maps.reshape(maps.shape[0], -1), axis=1)
+ 
+     return {
+         "median_map_positive": bool(np.all(median_map > 0.0)),
+         "within_1sigma_positive": bool(np.all(lower_1sigma > 0.0)),
++        "fully_nonnegative_draw_fraction": float(
++            np.mean(minimum_by_draw >= 0.0)
++        ),
+         "minimum_median_brightness_ppm": float(
+             np.min(median_map) * 1.0e6
+         ),
+@@ -972,7 +1082,7 @@ def coefficient_samples(data):
+     return coefficients
+ 
+ 
+-def reconstruct_maps(samples, nlon=360, nlat=180):
++def reconstruct_maps(samples, nlon=360, nlat=181):
+     """Render all posterior harmonic maps."""
+     maps = []
+     longitude = None
+@@ -994,6 +1104,44 @@ def wrap_longitude(longitude):
+     return (np.asarray(longitude) + 180.0) % 360.0 - 180.0
+ 
+ 
++def _has_spatial_variation(values):
++    """Return whether finite values contain a resolved spatial range."""
++    values = np.asarray(values, dtype=float)
++    finite = values[np.isfinite(values)]
++    if finite.size < 2:
++        return False
++    scale = max(float(np.max(np.abs(finite))), np.finfo(float).tiny)
++    return bool(float(np.ptp(finite)) > 1.0e-12 * scale)
++
++
++def _profile_peak_longitudes(longitude_degrees, profiles):
++    """Return dayside profile peaks with the benchmark's parabolic refinement."""
++    longitude_degrees = np.asarray(longitude_degrees, dtype=float)
++    profiles = np.asarray(profiles, dtype=float)
++    if profiles.ndim != 2 or profiles.shape[1] != longitude_degrees.size:
++        raise ValueError("Profiles must have shape (samples, longitude).")
++
++    peaks = np.full(profiles.shape[0], np.nan)
++    if longitude_degrees.size == 0:
++        return peaks
++
++    step = float(np.median(np.diff(longitude_degrees))) if longitude_degrees.size > 1 else 0.0
++    for row_index, values in enumerate(profiles):
++        finite = np.isfinite(values)
++        if not np.any(finite) or not _has_spatial_variation(values):
++            continue
++        index = int(np.argmax(np.where(finite, values, -np.inf)))
++        peak = float(longitude_degrees[index])
++        if 0 < index < longitude_degrees.size - 1 and np.all(finite[index - 1:index + 2]):
++            lower, middle, upper = values[index - 1:index + 2]
++            denominator = lower - 2.0 * middle + upper
++            if abs(denominator) > np.finfo(float).eps:
++                delta = 0.5 * (lower - upper) / denominator
++                peak += float(np.clip(delta, -1.0, 1.0) * step)
++        peaks[row_index] = peak
++    return peaks
++
++
+ def hotspot_samples(maps, longitude, latitude):
+     """Return dayside-only longitude and latitude offsets for each posterior map and method."""
+     maps = np.asarray(maps, dtype=float)
+@@ -1004,7 +1152,10 @@ def hotspot_samples(maps, longitude, latitude):
+ 
+     methods = ("hottest_point", "equatorial", "lat_lon_averaged", "centre_of_flux")
+     result = {name: {"longitude_degrees": [], "latitude_degrees": []} for name in methods}
+-    lat0 = int(np.argmin(np.abs(lats)))
++    equator_indices = np.flatnonzero(np.isclose(lats, 0.0, atol=1.0e-12, rtol=0.0))
++    if not equator_indices.size:
++        raise ValueError("Latitude grid must contain an exact equator row.")
++    lat0 = int(equator_indices[0])
+     lon0 = int(np.argmin(np.abs(lons)))
+     dayside = (lons >= -90.0) & (lons <= 90.0)
+     if not np.any(dayside):
+@@ -1017,26 +1168,38 @@ def hotspot_samples(maps, longitude, latitude):
+         if not np.any(np.isfinite(dayside_values)):
+             raise ValueError("A posterior map has no finite dayside pixels.")
+ 
++        # A flat dayside has no unique maximum or hotspot location. Returning
++        # the first grid point would create a false location in old degree-0
++        # archives and in uniform control fits.
++        if not _has_spatial_variation(dayside_values):
++            for coordinates in result.values():
++                coordinates["longitude_degrees"].append(np.nan)
++                coordinates["latitude_degrees"].append(np.nan)
++            continue
++
+         ilat, ilon = np.unravel_index(np.nanargmax(dayside_values), dayside_values.shape)
+         result["hottest_point"]["longitude_degrees"].append(dayside_lons[ilon])
+         result["hottest_point"]["latitude_degrees"].append(lats[ilat])
+ 
+         equator = dayside_values[lat0, :]
+         meridian = values[:, lon0]
+-        result["equatorial"]["longitude_degrees"].append(dayside_lons[np.nanargmax(equator)] if np.any(np.isfinite(equator)) else np.nan)
+-        result["equatorial"]["latitude_degrees"].append(lats[np.nanargmax(meridian)] if np.any(np.isfinite(meridian)) else np.nan)
++        equatorial_peak = _profile_peak_longitudes(dayside_lons, equator[None, :])[0]
++        result["equatorial"]["longitude_degrees"].append(equatorial_peak)
++        result["equatorial"]["latitude_degrees"].append(lats[np.nanargmax(meridian)] if _has_spatial_variation(meridian) else np.nan)
+ 
+-        latitude_weights = np.cos(np.deg2rad(lats))
++        profile_weights = np.cos(np.deg2rad(lats)) ** 2
+         valid = np.isfinite(dayside_values)
+-        weighted_sum = np.sum(np.where(valid, dayside_values, 0.0) * latitude_weights[:, None], axis=0)
+-        weight_sum = np.sum(valid * latitude_weights[:, None], axis=0)
++        weighted_sum = np.sum(np.where(valid, dayside_values, 0.0) * profile_weights[:, None], axis=0)
++        weight_sum = np.sum(valid * profile_weights[:, None], axis=0)
+         lon_profile = np.divide(weighted_sum, weight_sum, out=np.full_like(weighted_sum, np.nan), where=weight_sum > 0)
+         lat_profile = np.nanmean(dayside_values, axis=1)
+-        result["lat_lon_averaged"]["longitude_degrees"].append(dayside_lons[np.nanargmax(lon_profile)])
+-        result["lat_lon_averaged"]["latitude_degrees"].append(lats[np.nanargmax(lat_profile)])
++        weighted_peak = _profile_peak_longitudes(dayside_lons, lon_profile[None, :])[0]
++        result["lat_lon_averaged"]["longitude_degrees"].append(weighted_peak)
++        result["lat_lon_averaged"]["latitude_degrees"].append(lats[np.nanargmax(lat_profile)] if _has_spatial_variation(lat_profile) else np.nan)
+ 
+         brightness = np.where(np.isfinite(dayside_values), dayside_values, 0.0)
+-        weights = brightness * latitude_weights[:, None]
++        area_weights = np.cos(np.deg2rad(lats))
++        weights = brightness * area_weights[:, None]
+         denominator = np.sum(weights)
+         if np.isfinite(denominator) and denominator > 1e-30:
+             lon_rad = np.deg2rad(lon_grid)
+@@ -1253,6 +1416,7 @@ def plot_centre_of_flux_bounds(ax, centre_of_flux):
+ def plot_map_summary(maps, longitude, latitude, stats_directory, injection=None, centre_of_flux=None):
+     """Plot posterior dayside maps on an oval disc with non-overlapping annotations."""
+     from matplotlib.lines import Line2D
++    style_axis = _apply_wasp15b_style()
+     lons = np.asarray(wrap_longitude(np.degrees(longitude)), dtype=float)
+     lats = np.degrees(np.asarray(latitude, dtype=float))
+     mask = (lons >= -90.0) & (lons <= 90.0)
+@@ -1265,11 +1429,26 @@ def plot_map_summary(maps, longitude, latitude, stats_directory, injection=None,
+     xx, yy = dayside_projection(lon_grid, lat_grid)
+     injection_point = injected_hotspot(injection)
+     samples = hotspot_samples(maps, longitude, latitude)
+-    for filename, values, title, label in (("map_median.png", median_map, "Posterior median dayside map", "Brightness / ppm"), ("map_standard_deviation.png", standard_deviation, "Dayside map standard deviation", "Brightness uncertainty / ppm")):
++    for filename, values, label in (("map_median.png", median_map, "Disk-equivalent contrast (ppm)"), ("map_standard_deviation.png", standard_deviation, "Disk-equivalent contrast uncertainty (ppm)")):
+         fig = plt.figure(figsize=(10.5, 7.2))
+         ax = fig.add_axes([0.07, 0.22, 0.76, 0.62])
+         cax = fig.add_axes([0.87, 0.32, 0.025, 0.42])
+-        image = ax.contourf(xx, yy, values * 1.0e6, levels=32, cmap="Purples_r", zorder=1)
++        values_ppm = values * 1.0e6
++        finite_ppm = values_ppm[np.isfinite(values_ppm)]
++        if finite_ppm.size and np.ptp(finite_ppm) <= max(
++            1.0e-9, float(np.max(np.abs(finite_ppm))) * 1.0e-12
++        ):
++            centre = float(np.median(finite_ppm))
++            if filename == "map_standard_deviation.png":
++                limits = (0.0, max(float(np.max(finite_ppm)) * 1.01, 1.0))
++            else:
++                padding = max(abs(centre) * 1.0e-6, 1.0)
++                limits = (centre - padding, centre + padding)
++            contour_levels = np.linspace(*limits, 32)
++        else:
++            contour_levels = 32
++        image = ax.contourf(xx, yy, values_ppm, levels=contour_levels, cmap="Purples_r", zorder=1)
++        style_axis(ax)
+         draw_dayside_grid(ax)
+         handles = []
+         if injection_point is not None and -90.0 <= injection_point[0] <= 90.0:
+@@ -1281,26 +1460,30 @@ def plot_map_summary(maps, longitude, latitude, stats_directory, injection=None,
+         if centre_handle is not None:
+             handles.append(centre_handle)
+         colorbar = fig.colorbar(image, cax=cax)
+-        colorbar.set_label(label, fontsize=10)
+-        fig.suptitle(title, fontsize=14, y=0.95)
++        colorbar.set_label(label, fontsize=8)
+         if handles:
+-            fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.46, 0.055), ncol=min(3, len(handles)), fontsize=9, frameon=False)
+-        fig.text(0.45, 0.15, "Dayside hemisphere | East-positive longitude | North-positive latitude", ha="center", fontsize=9, color="#555555")
++            fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.46, 0.055), ncol=min(3, len(handles)), fontsize=7.5, frameon=False)
++        fig.text(0.45, 0.15, "Dayside hemisphere | East-positive longitude | North-positive latitude", ha="center", fontsize=7, color="#555555")
+         fig.savefig(stats_directory / filename, dpi=200, bbox_inches="tight", pad_inches=0.2)
++        fig.savefig(stats_directory / filename.replace(".png", ".pdf"), bbox_inches="tight", pad_inches=0.2)
+         plt.close(fig)
+ 
+ def analyse_map(data, stats_directory):
+     """Analyse a spherical-harmonic or pixel map posterior."""
+     coefficients = coefficient_samples(data)
+     longitude, latitude, maps = reconstruct_maps(coefficients)
++    # render_map returns raw intensity. Report products use disk-equivalent
++    # contrast, which is pi times that intensity. Keep the rendered values and
++    # saved physical model arrays unchanged.
++    contrast_maps = np.pi * maps
+ 
+-    hotspot = hotspot_statistics(maps, longitude, latitude)
+-    plot_map_summary(maps, longitude, latitude, stats_directory, data.get("injection_metadata"), hotspot.get("centre_of_flux"))
++    hotspot = hotspot_statistics(contrast_maps, longitude, latitude)
++    plot_map_summary(contrast_maps, longitude, latitude, stats_directory, data.get("injection_metadata"), hotspot.get("centre_of_flux"))
+ 
+ 
+-    median_map = np.median(maps, axis=0)
++    median_map = np.median(contrast_maps, axis=0)
+ 
+-    positivity = map_positivity_statistics(maps)
++    positivity = map_positivity_statistics(contrast_maps)
+ 
+     return {
+         "n_coefficient_samples": int(coefficients.shape[0]),
+@@ -1319,6 +1502,8 @@ def analyse_map(data, stats_directory):
+ 
+ def longitude_profile_samples(data, nlon=1441):
+     """Evaluate every posterior longitude-map sample on a common longitude grid."""
++    from robert_mapping.physics import evaluate_longitude_map
++
+     posterior = data["posterior"]
+     if "coefficients" not in posterior:
+         raise KeyError("Longitude fit posterior does not contain coefficients.")
+@@ -1351,11 +1536,7 @@ def longitude_hotspot_samples(longitude_degrees, profiles):
+     mask = (longitude_degrees >= -90) & (longitude_degrees <= 90)
+     if not np.any(mask):
+         raise ValueError("No dayside longitudes in grid.")
+-    result = np.full(profiles.shape[0], np.nan)
+-    for i, values in enumerate(profiles[:, mask]):
+-        if np.any(np.isfinite(values)):
+-            result[i] = longitude_degrees[mask][int(np.nanargmax(values))]
+-    return result
++    return _profile_peak_longitudes(longitude_degrees[mask], profiles[:, mask])
+ 
+ def plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory, injection=None, hotspot_draws=None):
+     """Plot dayside longitudinal profile, input offset and hottest-point 1-sigma band."""
+@@ -1366,10 +1547,12 @@ def plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory
+     median = np.nanmedian(values, axis=0)
+     q16, q84 = np.nanquantile(values, [0.16, 0.84], axis=0)
+     q025, q975 = np.nanquantile(values, [0.025, 0.975], axis=0)
+-    fig, ax = plt.subplots(figsize=(10, 5))
+-    ax.fill_between(x, q025 * 1e6, q975 * 1e6, color=PLUM, alpha=0.18, label="95% brightness credible interval")
+-    ax.fill_between(x, q16 * 1e6, q84 * 1e6, color=MEDIUMPURPLE, alpha=0.25, label="68% brightness credible interval")
+-    ax.plot(x, median * 1e6, color=MEDIUMPURPLE, linewidth=2.0, label="Posterior median brightness")
++    style_axis = _apply_wasp15b_style()
++    fig, ax = plt.subplots(figsize=(6.5, 4.0))
++    style_axis(ax)
++    ax.fill_between(x, q025 * 1e6, q975 * 1e6, color=PLUM, alpha=0.18, label="95% posterior interval")
++    ax.fill_between(x, q16 * 1e6, q84 * 1e6, color=MEDIUMPURPLE, alpha=0.25, label="68% posterior interval")
++    ax.plot(x, median * 1e6, color=MEDIUMPURPLE, linewidth=1.5, label="Posterior median model")
+     ax.axvline(0.0, color="black", linestyle="--", linewidth=1.0, label="Substellar longitude")
+     if hotspot_draws is not None:
+         valid = np.asarray(hotspot_draws, dtype=float)
+@@ -1386,10 +1569,11 @@ def plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory
+         if not np.isclose(lat, 0):
+             label += f" (latitude offset = {lat:g} deg)"
+         ax.axvline(lon, color="cyan", linestyle="-.", linewidth=1.8, label=label)
+-    ax.set(xlim=(-90, 90), xlabel="Longitude / degrees", ylabel="Brightness / ppm")
+-    ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, frameon=False)
+-    fig.subplots_adjust(bottom=0.32, top=0.92, left=0.12, right=0.97)
++    ax.set(xlim=(-90, 90), xlabel="Longitude / degrees", ylabel="Disk-equivalent contrast (ppm)")
++    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.20), ncol=2)
++    fig.subplots_adjust(bottom=0.34, top=0.97, left=0.13, right=0.97)
+     fig.savefig(stats_directory / "longitude_profile.png", dpi=180)
++    fig.savefig(stats_directory / "longitude_profile.pdf")
+     plt.close(fig)
+ 
+ def analyse_longitude_map(data, stats_directory):
+@@ -1401,12 +1585,13 @@ def analyse_longitude_map(data, stats_directory):
+     longitude_resolution = 0.5 * float(np.median(np.diff(longitude_degrees)))
+     hotspot = add_resolution_uncertainty(hotspot, longitude_resolution, circular=False)
+ 
+-    plot_longitude_profile(longitude_degrees, profiles, hotspot, stats_directory, data.get("injection_metadata"), hotspot_samples)
++    contrast_profiles = np.pi * profiles
++    plot_longitude_profile(longitude_degrees, contrast_profiles, hotspot, stats_directory, data.get("injection_metadata"), hotspot_samples)
+ 
+ 
+-    median_profile = np.nanmedian(profiles, axis=0)
++    median_profile = np.nanmedian(contrast_profiles, axis=0)
+ 
+-    positivity = map_positivity_statistics(profiles)
++    positivity = map_positivity_statistics(contrast_profiles)
+ 
+     return {
+         "n_coefficient_samples": int(profiles.shape[0]),
+@@ -1736,7 +1921,16 @@ def save_parameter_csv(data, stats_directory):
+ def calculate_stats(fit_directory):
+     """Calculate and save all available statistics for one fit."""
+     data = load_fit(fit_directory)
+-    fit_type = detect_fit_type(data)
++    fit_type_note = None
++    try:
++        fit_type = detect_fit_type(data)
++    except ValueError as error:
++        if "compatible with both longitude and spherical-harmonic fits" not in str(error):
++            raise
++        # Keep the fit, residual, and posterior summaries available for old
++        # archives. Skip map-specific results until the saved mode is known.
++        fit_type = "ambiguous"
++        fit_type_note = str(error)
+ 
+     stats_directory = data["directory"] / "stats"
+     stats_directory.mkdir(parents=True, exist_ok=True)
+@@ -1744,6 +1938,8 @@ def calculate_stats(fit_directory):
+     print(f"Fit directory: {data['directory']}")
+     print(f"Fit type: {fit_type}")
+     print(f"Stats directory: {stats_directory}")
++    if fit_type_note is not None:
++        print(f"WARNING: {fit_type_note}")
+ 
+     n_parameters, parameter_count_details = sampled_parameter_count(data["posterior"], fit_type, data["metadata"].get("degree"), metadata=data["metadata"], return_details=True)
+     print(f"Free parameter count: {n_parameters} ({parameter_count_details['count_method']})")
+@@ -1800,6 +1996,7 @@ def calculate_stats(fit_directory):
+         "injection_metadata": data.get("injection_metadata"),
+         "fit_name": data["metadata"].get("name", data["directory"].name),
+         "fit_type": fit_type,
++        "fit_type_note": fit_type_note,
+         "degree": data["metadata"].get("degree"),
+         "fit_directory": str(data["directory"]),
+         "fit_statistics": fit_statistics,
+@@ -1893,4 +2090,4 @@ def main():
+ 
+ 
+ if __name__ == "__main__":
+-    main()
+\ No newline at end of file
++    main()
+diff --git a/tests/test_checkpoint_identity.py b/tests/test_checkpoint_identity.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..50d7e3ae5077a6ab4a6723701784b2380a4f1619
+--- /dev/null
++++ b/tests/test_checkpoint_identity.py
+@@ -0,0 +1,249 @@
++from __future__ import annotations
++
++from dataclasses import replace
++import os
++from pathlib import Path
++import subprocess
++import sys
++from types import SimpleNamespace
++
++import jax
++import jax.numpy as jnp
++import numpy as np
++import numpyro
++import numpyro.distributions as dist
++import pytest
++
++from my_tools.checkpoint_identity import fit_checkpoint_identity
++from my_tools.data_preprocessing.config import (
++    ComputeConfig,
++    DataConfig,
++    FitSpec,
++    InferenceConfig,
++    ParameterModes,
++    ParameterSetting,
++    PreprocessingConfig,
++    Prior,
++    ProjectConfig,
++    PriorsConfig,
++    SystematicsConfig,
++    SystematicsPriors,
++    SystemConfig,
++)
++from my_tools.fitting.inference import apply_systematics_and_likelihood, parameter_distribution, run_nuts
++from my_tools.k_folds.functions import (
++    checkpoint_matches_fold,
++    load_fold_checkpoint,
++    load_fold_checkpoint_summary,
++    save_fold_checkpoint,
++)
++
++
++def _config(*, r1_prior=Prior(0.1, 0.02), inference=None):
++    return SimpleNamespace(
++        schema_version=1,
++        project=ProjectConfig(name="checkpoint-test", seed=7),
++        data=DataConfig(Path("time.npy"), Path("flux.npy"), Path("error.npy"), exposure_seconds=12.0),
++        preprocessing=PreprocessingConfig(),
++        system=SystemConfig(3.0, 10.0, 8.0, 0.1, 87.0, 0.01, 0.3, 0.2),
++        systematics=SystematicsConfig(),
++        compute=ComputeConfig(),
++        inference=inference or InferenceConfig(),
++        priors=PriorsConfig(systematics=SystematicsPriors(r1=r1_prior)),
++    )
++
++
++def _fit_spec(checkpoint_dir=None, *, max_draws=8, min_draws=100):
++    inference = {
++        "auto_converge": True,
++        "optimize_first": False,
++        "monitor_parameters": ("x",),
++        "warmup": 4,
++        "target_accept": 0.8,
++        "dense_mass": False,
++        "chain_method": "sequential",
++        "progress_bar": False,
++        "batch_draws": 8,
++        "max_draws_per_chain": max_draws,
++        "min_draws_per_chain": min_draws,
++        "ess_limit": 1.0e9,
++        "rhat_limit": 1.0e9,
++    }
++    if checkpoint_dir is not None:
++        inference["_checkpoint_dir"] = str(checkpoint_dir)
++    return FitSpec(
++        name="checkpoint-test",
++        type="spherical_harmonic",
++        degree=0,
++        parameters=ParameterModes(systematics="fit"),
++        inference=inference,
++    )
++
++
++def _model():
++    numpyro.sample("x", dist.Normal(0.0, 1.0))
++
++
++def test_fit_identity_tracks_data_and_prior_but_ignores_draw_cap():
++    config = _config()
++    fit_spec = _fit_spec()
++    data = (np.arange(4.0), np.ones(4), np.full(4, 0.01))
++    identity = fit_checkpoint_identity(config, fit_spec, data, model=_model)
++
++    changed_flux = (data[0], data[1] + 1.0, data[2])
++    assert fit_checkpoint_identity(config, fit_spec, changed_flux, model=_model) != identity
++
++    changed_prior = SimpleNamespace(**vars(config))
++    changed_prior.priors = PriorsConfig(systematics=SystematicsPriors(r1=Prior(0.2, 0.02)))
++    assert fit_checkpoint_identity(changed_prior, fit_spec, data, model=_model) != identity
++
++    changed_runtime_limit = _fit_spec(max_draws=8000)
++    assert fit_checkpoint_identity(config, changed_runtime_limit, data, model=_model) == identity
++
++
++def test_nuts_resumes_same_inputs_when_draw_cap_increases(tmp_path, capsys):
++    checkpoint_dir = tmp_path / "nuts_checkpoint"
++    config = _config(
++        inference=InferenceConfig(
++            chains=2,
++            chain_method="sequential",
++            progress_bar=False,
++            warmup=4,
++            target_accept=0.8,
++            dense_mass=False,
++            auto_converge=True,
++            batch_draws=8,
++            max_draws_per_chain=8,
++            min_draws_per_chain=100,
++            monitor_parameters=("x",),
++            ess_limit=1.0e9,
++            rhat_limit=1.0e9,
++        ),
++    )
++    fit_spec = _fit_spec(checkpoint_dir, max_draws=8, min_draws=100)
++    data = (np.arange(8.0), np.ones(8), np.full(8, 0.01))
++
++    run_nuts(_model, {}, config, fit_spec, checkpoint_data=data)
++    checkpoint = checkpoint_dir / "state.pkl"
++    assert checkpoint.is_file()
++    import pickle
++
++    with checkpoint.open("rb") as handle:
++        first_state = pickle.load(handle)
++    assert first_state["total_draws"] == 8
++    identity = first_state["checkpoint_identity"]
++
++    larger_fit_spec = _fit_spec(checkpoint_dir, max_draws=16, min_draws=100)
++    run_nuts(_model, {}, config, larger_fit_spec, checkpoint_data=data)
++    output = capsys.readouterr().out
++    assert "Resuming NUTS from 8 draws per chain" in output
++
++    with checkpoint.open("rb") as handle:
++        resumed_state = pickle.load(handle)
++    assert resumed_state["checkpoint_identity"] == identity
++    assert resumed_state["total_draws"] == 16
++
++    changed_data = (data[0], data[1] + 0.001, data[2])
++    changed_fit_spec = _fit_spec(checkpoint_dir, max_draws=8, min_draws=100)
++    run_nuts(_model, {}, config, changed_fit_spec, checkpoint_data=changed_data)
++    restart_output = capsys.readouterr().out
++    assert "does not match the current data" in restart_output
++    with checkpoint.open("rb") as handle:
++        restarted_state = pickle.load(handle)
++    assert restarted_state["total_draws"] == 8
++    assert restarted_state["checkpoint_identity"] != identity
++
++
++def test_fold_identity_rejects_changed_or_legacy_checkpoints(tmp_path):
++    path = tmp_path / "fold_0.npz"
++    result = {"fold_elpd": -2.0, "pointwise_elpd": np.asarray([-1.0, -1.0]), "divergences": 0}
++    save_fold_checkpoint(path, 1, None, 0, [2, 4], np.asarray([2, 3]), result, checkpoint_identity="current")
++    saved = load_fold_checkpoint_summary(path)
++
++    assert checkpoint_matches_fold(saved, 1, None, 0, [2, 4], np.asarray([2, 3]), expected_identity="current")
++    assert not checkpoint_matches_fold(saved, 1, None, 0, [2, 4], np.asarray([2, 3]), expected_identity="changed")
++
++    legacy_path = tmp_path / "legacy_fold_0.npz"
++    save_fold_checkpoint(legacy_path, 1, None, 0, [2, 4], np.asarray([2, 3]), result)
++    legacy = load_fold_checkpoint_summary(legacy_path)
++    full_legacy = load_fold_checkpoint(legacy_path)
++    assert legacy["checkpoint_identity"] is None
++    assert full_legacy["fold_elpd"] == -2.0
++    assert not checkpoint_matches_fold(legacy, 1, None, 0, [2, 4], np.asarray([2, 3]), expected_identity="current")
++
++
++def test_r1_uses_positive_support_and_rejects_nonpositive_options():
++    config = _config()
++    fit_spec = FitSpec(
++        name="ramp-test",
++        type="spherical_harmonic",
++        degree=0,
++        parameters=ParameterModes(systematics="fit"),
++    )
++    distribution = parameter_distribution(config, fit_spec, "r1")
++    draws = np.asarray(distribution.sample(jax.random.key(3), sample_shape=(100,)))
++    assert np.all(draws > 0.0)
++
++    normal_spec = replace(
++        fit_spec,
++        parameters=replace(
++            fit_spec.parameters,
++            individual={"r1": ParameterSetting(mode="fit", prior=Prior(0.1, 0.02), distribution="normal")},
++        ),
++    )
++    with pytest.raises(ValueError, match="r1 Normal prior"):
++        parameter_distribution(config, normal_spec, "r1")
++
++    nonpositive_uniform = replace(
++        fit_spec,
++        parameters=replace(
++            fit_spec.parameters,
++            individual={"r1": ParameterSetting(mode="fit", prior=Prior(0.0, 1.0), distribution="uniform")},
++        ),
++    )
++    with pytest.raises(ValueError, match="positive lower bound"):
++        parameter_distribution(config, nonpositive_uniform, "r1")
++
++    fixed_bad = replace(
++        fit_spec,
++        parameters=replace(
++            fit_spec.parameters,
++            individual={"r1": ParameterSetting(mode="fixed", value=0.0)},
++        ),
++    )
++    with pytest.raises(ValueError, match="fixed r1 ramp time constant"):
++        apply_systematics_and_likelihood(
++            jnp.ones(2), jnp.asarray([0.0, 1.0]), jnp.ones(2), jnp.ones(2), config, fixed_bad
++        )
++
++
++def test_harmonic_launcher_import_does_not_load_optional_modules():
++    staging_root = Path(__file__).resolve().parents[2]
++    environment = dict(os.environ)
++    environment["PYTHONPATH"] = os.pathsep.join(
++        [str(staging_root), environment.get("PYTHONPATH", "")]
++    )
++    script = r"""
++import importlib.abc
++import sys
++
++class RejectOptionalModules(importlib.abc.MetaPathFinder):
++    def find_spec(self, fullname, path=None, target=None):
++        if (fullname == "openpyxl" or fullname.startswith("openpyxl.")
++                or fullname in {"my_tools.fitting.longitude_fit", "my_tools.results_analysis.comparisons"}):
++            raise ModuleNotFoundError(fullname)
++
++sys.meta_path.insert(0, RejectOptionalModules())
++import my_tools.main
++assert "my_tools.fitting.longitude_fit" not in sys.modules
++assert "my_tools.results_analysis.comparisons" not in sys.modules
++"""
++    result = subprocess.run(
++        [sys.executable, "-c", script],
++        cwd=staging_root,
++        env=environment,
++        check=False,
++        capture_output=True,
++        text=True,
++    )
++    assert result.returncode == 0, result.stderr
+diff --git a/wasp121b_benchmark.py b/wasp121b_benchmark.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6aa849724bcb6efc9d6982350ba3b80120618d43
+--- /dev/null
++++ b/wasp121b_benchmark.py
+@@ -0,0 +1,64 @@
++"""Run the ROBERT benchmark on the uncorrected my_tools MIRI/LRS table."""
++
++from __future__ import annotations
++
++import argparse
++import json
++from dataclasses import replace
++from pathlib import Path
++from runpy import run_path
++
++from robert_mapping.config import load_config
++from robert_mapping.inference.run import run_fit
++
++
++DEFAULT_TABLE = (
++    Path(__file__).resolve().parent / "files" / "data" / "WASP121b" / "MIRI_LRS"
++    / "MIRI_LRS_broadband.txt"
++)
++EXAMPLES = {
++    "degree1": "study_wasp121b_miri_lrs_degree1.yml",
++    "uniform": "study_wasp121b_miri_lrs_uniform.yml",
++}
++
++
++def run_benchmark(repository: Path, table: Path, output: Path) -> None:
++    """Run the matched map and uniform control with the archived settings."""
++
++    repository, table, output = (path.resolve() for path in (repository, table, output))
++    if not table.is_file():
++        raise FileNotFoundError(table)
++    config_paths = {case: repository / "examples" / name for case, name in EXAMPLES.items()}
++    configs = {case: load_config(path) for case, path in config_paths.items()}
++    prepare_table = run_path(str(repository / "tools" / "prepare_wasp121_miri.py"))["_prepare_table"]
++    output.mkdir(parents=True, exist_ok=False)
++    data = output / "observations.npz"
++    record = prepare_table(table, data)
++    (output / "input_audit.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
++    for case, template in configs.items():
++        config = replace(
++            template,
++            data=replace(template.data, file=data),
++            # Allocate one thread per chain so ROBERT can run all three seeded
++            # chains in parallel, as in the reference fit.
++            compute=replace(template.compute, threads=1),
++            output=replace(template.output, directory=output / case, overwrite=False),
++        )
++        run_fit(config)
++        if case == "degree1":
++            from robert_mapping.benchmark.production_report import make_production_report
++
++            make_production_report(config)
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--repository", type=Path, default=Path.cwd(), help="ROBERT Mapping checkout")
++    parser.add_argument("--table", type=Path, default=DEFAULT_TABLE, help="Original broadband input table")
++    parser.add_argument("--output", type=Path, required=True, help="New benchmark output directory")
++    args = parser.parse_args()
++    run_benchmark(args.repository, args.table, args.output)
++
++
++if __name__ == "__main__":
++    main()
