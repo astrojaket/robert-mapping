@@ -36,6 +36,7 @@ from ..physics import (
 from ..systematics import build_systematics_design
 from .linear import LinearGaussianPosterior, fit_linear_gaussian
 from . import numpyro_backend
+from .posterior import save_samples_archive
 from .numpyro_backend import NumpyroRun, sample_positive_map
 
 try:
@@ -1407,7 +1408,45 @@ def run_fit(config: MappingConfig) -> FitResult:
         sample_payload.update(
             {key: np.asarray(value) for key, value in run.extra_fields.items()}
         )
-        np.savez_compressed(samples_path, **sample_payload)
+        if str(config.output.posterior_format).lower() == "compact":
+            if is_longitude:
+                compact_map_design = bundle.map_design
+                save_map_sample_key = coefficient_key
+            else:
+                active_indices = np.asarray(
+                    config.map.active_harmonic_indices
+                    if config.map.active_harmonic_indices
+                    else tuple(range(ncoeff(bundle.harmonic_degree))),
+                    dtype=int,
+                )
+                save_map_sample_key = "posterior_map_samples"
+                sample_payload[save_map_sample_key] = harmonic_samples[:, active_indices]
+                compact_map_design = bundle.map_design[:, active_indices]
+        else:
+            compact_map_design = np.empty((curve.n_observations, 0), dtype=float)
+            save_map_sample_key = coefficient_key
+        save_samples_archive(
+            samples_path,
+            sample_payload,
+            posterior_format=config.output.posterior_format,
+            map_design=compact_map_design,
+            stellar_flux=bundle.stellar_flux,
+            systematics_design=bundle.systematics_design,
+            map_sample_key=save_map_sample_key,
+            systematics_mode=(
+                bundle.systematics_mode
+                if bundle.systematics_mode != "corrected"
+                else "additive"
+            ),
+            multiplicative_composition="linearized",
+            systematics_names=bundle.systematics_names,
+            systematics_model_present="systematics_model" in sample_payload,
+            systematics_in_flux="systematics_model" in run.samples,
+            backend="direct_harmonics",
+            sampler_dtype=np.asarray(
+                run.samples.get("flux", harmonic_samples)
+            ).dtype,
+        )
         return FitResult(
             status="complete",
             sampler=sampler,
@@ -1458,11 +1497,10 @@ def run_fit(config: MappingConfig) -> FitResult:
         for key in ("ramp_amplitude", "ramp_rate_per_day", "error_scale")
         if run.grouped_samples is not None and key in run.grouped_samples
     }
-    np.savez_compressed(
-        samples_path,
-        pixels=pixel_samples,
-        harmonic_coefficients=harmonic_samples,
-        flux=details["flux_samples"],
+    sample_payload = {
+        "pixels": pixel_samples,
+        "harmonic_coefficients": harmonic_samples,
+        "flux": details["flux_samples"],
         **(
             {
                 "systematics_coefficients": np.asarray(
@@ -1500,6 +1538,52 @@ def run_fit(config: MappingConfig) -> FitResult:
         **nonlinear_payload,
         **grouped_nonlinear_payload,
         **{key: np.asarray(value) for key, value in run.extra_fields.items()},
+    }
+    is_compact = str(config.output.posterior_format).lower() == "compact"
+    sampler_dtype = np.asarray(run.samples.get("flux", pixel_samples)).dtype
+    pixel_design = (
+        np.asarray(bundle.map_design @ details["transform"], dtype=float)
+        if is_compact
+        else np.empty((curve.n_observations, 0), dtype=float)
+    )
+    ramp_elapsed_days = None
+    if is_compact and config.systematics.fit_ramp_rate:
+        time_seconds = np.asarray(
+            (
+                np.asarray(bundle.time_days, dtype=float)
+                - float(np.asarray(bundle.time_days, dtype=float)[0])
+            )
+            * 86_400.0,
+            dtype=sampler_dtype,
+        )
+        ramp_elapsed_days = (
+            time_seconds - time_seconds[0]
+        ) / np.asarray(86_400.0, dtype=sampler_dtype)
+    save_samples_archive(
+        samples_path,
+        sample_payload,
+        posterior_format=config.output.posterior_format,
+        map_design=pixel_design,
+        stellar_flux=bundle.stellar_flux,
+        systematics_design=bundle.systematics_design,
+        map_sample_key="pixels",
+        systematics_mode=(
+            bundle.systematics_mode
+            if bundle.systematics_mode != "corrected"
+            else "additive"
+        ),
+        multiplicative_composition=(
+            str(config.systematics.multiplicative_composition)
+            if bundle.systematics_mode == "multiplicative"
+            else "linearized"
+        ),
+        systematics_names=bundle.systematics_names,
+        systematics_model_present="systematics_model" in sample_payload,
+        systematics_in_flux="systematics_model" in run.samples,
+        backend="positive_map",
+        ramp_elapsed_days=ramp_elapsed_days,
+        fitted_ramp_rate=bool(config.systematics.fit_ramp_rate),
+        sampler_dtype=sampler_dtype,
     )
     return FitResult(
         status="complete",
