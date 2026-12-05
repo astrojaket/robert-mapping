@@ -90,6 +90,7 @@ benchmark fits and all WASP-121b runs needed by the combined report.
 | [Glossary](docs/student_glossary.md) | Terms used in the code and reports |
 | [Hammond audit](docs/hammond2024_audit.md) | Reference-fit assumptions and limits |
 | [Benchmarks](BENCHMARKS.md) | Historical local check results |
+| [Compact posterior archives](docs/compact_posterior_archives.md) | Save parameter samples without per-sample light curves |
 
 ## Model limits
 
