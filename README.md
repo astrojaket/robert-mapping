@@ -90,7 +90,8 @@ benchmark fits and all WASP-121b runs needed by the combined report.
 | [Glossary](docs/student_glossary.md) | Terms used in the code and reports |
 | [Hammond audit](docs/hammond2024_audit.md) | Reference-fit assumptions and limits |
 | [Benchmarks](BENCHMARKS.md) | Historical local check results |
-| [Compact posterior archives](docs/compact_posterior_archives.md) | Save parameter samples without per-sample light curves |
+| [Compact posterior archives](docs/compact_posterior_archives.md) | Reduce archive size and rebuild light curves from saved draws |
+| [`my_tools` audit fixes](contrib/my_tools/README.md) | Apply the tested patch and reproduce the WASP-121b MIRI/LRS benchmark |
 
 ## Model limits
 
